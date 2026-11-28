@@ -22,9 +22,13 @@ _Avoid_: Picture, photo
 The nominal elapsed time between consecutive Source Images during uninterrupted capture.
 _Avoid_: Time step, FPS, sample rate
 
+**Capture Window**:
+A recurring local weekday and/or time-of-day schedule used to retain or exclude Source Images by when they were photographed.
+_Avoid_: Time slice, date filter, cron rule
+
 **Temporal Gap**:
-An interruption in an Image Sequence where the elapsed time between two consecutive Source Images exceeds the Capture Cadence beyond normal timer jitter.
-_Avoid_: Temporary gap, missing frame
+An unscheduled interruption in an Image Sequence where the elapsed time within active Capture Windows between two consecutive retained Source Images exceeds the Capture Cadence beyond normal timer jitter.
+_Avoid_: Temporary gap, missing frame, scheduled exclusion
 
 **Gap Slate**:
 One or more synthetic dark Video Frames inserted at a Temporal Gap displaying the skipped duration and boundary timestamps.
