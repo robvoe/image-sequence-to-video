@@ -1,0 +1,889 @@
+"""Verify CLI argument parsing and startup validation."""
+
+import datetime
+import pathlib
+
+import pytest
+
+from i2v._cli_parser import parse_cadence_duration, parse_cli_args, parse_resolution_spec
+from i2v._errors import CliValidationError
+from i2v._models import (
+    AspectMismatchPolicy,
+    EncodingConfig,
+    ExposureConfig,
+    FrameDimensions,
+    GapConfig,
+    GapMode,
+    Language,
+    OutputConfig,
+    OverlayConfig,
+    OverlayCorner,
+    OverlayPlacement,
+    RenderConfig,
+    ResolutionPreset,
+    ResolutionSpec,
+    ScanConfig,
+    VideoCodec,
+)
+
+
+def test_only_input_dir_with_dry_run_yields_documented_defaults(tmp_path: pathlib.Path) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+
+    config = parse_cli_args(["--dry-run", str(input_dir)])
+
+    expected_config = RenderConfig(
+        scan=ScanConfig(input_dir=input_dir, recursive=True, skip_invalid=False, dry_run=True),
+        output=OutputConfig(
+            output_path=None,
+            overwrite=False,
+            resolution_spec=ResolutionSpec(preset=ResolutionPreset.P720),
+            aspect_mismatch=AspectMismatchPolicy.PAD,
+            encoding=EncodingConfig(fps=10.0, codec=VideoCodec.H264, crf=23),
+        ),
+        gaps=GapConfig(
+            configured_cadence=None,
+            gap_multiplier=1.5,
+            gap_mode=GapMode.SLATE,
+            gap_slate_seconds=2.0,
+        ),
+        exposure=ExposureConfig(normalize_exposure=False, max_ev_shift=4.0),
+        overlays=OverlayConfig(
+            language=Language.EN,
+            timestamp=OverlayPlacement(
+                enabled=True,
+                position=OverlayCorner.BOTTOM_LEFT,
+                scale=1.0,
+            ),
+            day_dial=OverlayPlacement(
+                enabled=True,
+                position=OverlayCorner.BOTTOM_RIGHT,
+                scale=1.0,
+            ),
+        ),
+    )
+    assert config == expected_config
+    assert config.output.output_path is None
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_recursive", "expected_skip_invalid", "expected_dry_run"),
+    [
+        pytest.param((), True, False, False, id="defaults"),
+        pytest.param(("--no-recursive",), False, False, False, id="no-recursive"),
+        pytest.param(("--skip-invalid",), True, True, False, id="skip-invalid"),
+        pytest.param(("--dry-run",), True, False, True, id="dry-run"),
+    ],
+)
+def test_scan_flags_map_to_scan_config(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    expected_recursive: bool,
+    expected_skip_invalid: bool,
+    expected_dry_run: bool,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert config.scan == ScanConfig(
+        input_dir=input_dir,
+        recursive=expected_recursive,
+        skip_invalid=expected_skip_invalid,
+        dry_run=expected_dry_run,
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "create_existing_output", "expected_overwrite"),
+    [
+        pytest.param((), False, False, id="defaults"),
+        pytest.param(("--overwrite",), True, True, id="overwrite-existing-file"),
+        pytest.param(("--overwrite",), False, True, id="overwrite-new-file"),
+    ],
+)
+def test_output_flags_map_to_output_config(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    create_existing_output: bool,
+    expected_overwrite: bool,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+    if create_existing_output:
+        output_path.write_text("existing video")
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert config.output.output_path == output_path
+    assert config.output.overwrite is expected_overwrite
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_gaps"),
+    [
+        pytest.param((), GapConfig(), id="defaults"),
+        pytest.param(
+            ("--cadence", "2h"),
+            GapConfig(configured_cadence=datetime.timedelta(hours=2)),
+            id="cadence",
+        ),
+        pytest.param(
+            ("--gap-multiplier", "2.5"),
+            GapConfig(gap_multiplier=2.5),
+            id="gap-multiplier",
+        ),
+        pytest.param(("--gap-mode", "none"), GapConfig(gap_mode=GapMode.NONE), id="gap-mode-none"),
+        pytest.param(
+            ("--gap-slate-seconds", "3.5"),
+            GapConfig(gap_slate_seconds=3.5),
+            id="gap-slate-seconds",
+        ),
+    ],
+)
+def test_gap_flags_map_to_gap_config(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    expected_gaps: GapConfig,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert config.gaps == expected_gaps
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_exposure"),
+    [
+        pytest.param((), ExposureConfig(), id="defaults"),
+        pytest.param(
+            ("--normalize-exposure",),
+            ExposureConfig(normalize_exposure=True),
+            id="normalize-exposure",
+        ),
+        pytest.param(("--max-ev-shift", "0"), ExposureConfig(max_ev_shift=0.0), id="max-ev-shift"),
+    ],
+)
+def test_exposure_flags_map_to_exposure_config(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    expected_exposure: ExposureConfig,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert config.exposure == expected_exposure
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_overlays"),
+    [
+        pytest.param((), OverlayConfig(), id="defaults"),
+        pytest.param(("--lang", "de"), OverlayConfig(language=Language.DE), id="lang-de"),
+        pytest.param(
+            ("--no-timestamp",),
+            OverlayConfig(timestamp=OverlayPlacement(enabled=False)),
+            id="no-timestamp",
+        ),
+        pytest.param(
+            ("--no-day-dial",),
+            OverlayConfig(
+                day_dial=OverlayPlacement(
+                    enabled=False,
+                    position=OverlayCorner.BOTTOM_RIGHT,
+                )
+            ),
+            id="no-day-dial",
+        ),
+        pytest.param(
+            ("--timestamp-position", "bottom-left"),
+            OverlayConfig(timestamp=OverlayPlacement(position=OverlayCorner.BOTTOM_LEFT)),
+            id="timestamp-position-bottom-left",
+        ),
+        pytest.param(
+            ("--timestamp-position", "bottom-right"),
+            OverlayConfig(timestamp=OverlayPlacement(position=OverlayCorner.BOTTOM_RIGHT)),
+            id="timestamp-position-bottom-right",
+        ),
+        pytest.param(
+            ("--timestamp-position", "top-left"),
+            OverlayConfig(timestamp=OverlayPlacement(position=OverlayCorner.TOP_LEFT)),
+            id="timestamp-position-top-left",
+        ),
+        pytest.param(
+            ("--timestamp-position", "top-right"),
+            OverlayConfig(timestamp=OverlayPlacement(position=OverlayCorner.TOP_RIGHT)),
+            id="timestamp-position-top-right",
+        ),
+        pytest.param(
+            ("--dial-position", "bottom-left"),
+            OverlayConfig(day_dial=OverlayPlacement(position=OverlayCorner.BOTTOM_LEFT)),
+            id="dial-position-bottom-left",
+        ),
+        pytest.param(
+            ("--dial-position", "bottom-right"),
+            OverlayConfig(day_dial=OverlayPlacement(position=OverlayCorner.BOTTOM_RIGHT)),
+            id="dial-position-bottom-right",
+        ),
+        pytest.param(
+            ("--dial-position", "top-left"),
+            OverlayConfig(day_dial=OverlayPlacement(position=OverlayCorner.TOP_LEFT)),
+            id="dial-position-top-left",
+        ),
+        pytest.param(
+            ("--dial-position", "top-right"),
+            OverlayConfig(day_dial=OverlayPlacement(position=OverlayCorner.TOP_RIGHT)),
+            id="dial-position-top-right",
+        ),
+        pytest.param(
+            ("--timestamp-scale", "1.5"),
+            OverlayConfig(timestamp=OverlayPlacement(scale=1.5)),
+            id="timestamp-scale",
+        ),
+        pytest.param(
+            ("--dial-scale", "0.5"),
+            OverlayConfig(
+                day_dial=OverlayPlacement(
+                    position=OverlayCorner.BOTTOM_RIGHT,
+                    scale=0.5,
+                )
+            ),
+            id="dial-scale",
+        ),
+    ],
+)
+def test_overlay_flags_map_to_overlay_config(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    expected_overlays: OverlayConfig,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert config.overlays == expected_overlays
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_encoding"),
+    [
+        pytest.param((), EncodingConfig(), id="defaults"),
+        pytest.param(
+            ("--codec", "h265"),
+            EncodingConfig(codec=VideoCodec.H265, crf=28),
+            id="codec-h265-default-crf",
+        ),
+        pytest.param(("--fps", "24"), EncodingConfig(fps=24.0), id="fps"),
+        pytest.param(("--fps", "7.5"), EncodingConfig(fps=7.5), id="fractional-fps"),
+        pytest.param(("--crf", "17"), EncodingConfig(crf=17), id="crf-h264"),
+        pytest.param(
+            ("--codec", "h265", "--crf", "17"),
+            EncodingConfig(codec=VideoCodec.H265, crf=17),
+            id="crf-h265",
+        ),
+    ],
+)
+def test_encoding_flags_map_to_encoding_config(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    expected_encoding: EncodingConfig,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert config.output.encoding == expected_encoding
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_policy"),
+    [
+        pytest.param(("--aspect-mismatch", "pad"), AspectMismatchPolicy.PAD, id="pad"),
+        pytest.param(("--aspect-mismatch", "crop"), AspectMismatchPolicy.CROP, id="crop"),
+        pytest.param(("--aspect-mismatch", "fail"), AspectMismatchPolicy.FAIL, id="fail"),
+    ],
+)
+def test_aspect_mismatch_flag_maps_to_policy(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    expected_policy: AspectMismatchPolicy,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert config.output.aspect_mismatch is expected_policy
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "error_fragment"),
+    [
+        pytest.param(
+            ("--gap-multiplier", "nan"),
+            "must be a finite number",
+            id="gap-multiplier-nan",
+        ),
+        pytest.param(
+            ("--gap-multiplier", "inf"),
+            "must be a finite number",
+            id="gap-multiplier-inf",
+        ),
+        pytest.param(
+            ("--gap-multiplier=-inf",),
+            "must be a finite number",
+            id="gap-multiplier--inf",
+        ),
+        pytest.param(
+            ("--gap-slate-seconds", "nan"),
+            "must be a finite number",
+            id="gap-slate-seconds-nan",
+        ),
+        pytest.param(
+            ("--gap-slate-seconds", "inf"),
+            "must be a finite number",
+            id="gap-slate-seconds-inf",
+        ),
+        pytest.param(
+            ("--gap-slate-seconds=-inf",),
+            "must be a finite number",
+            id="gap-slate-seconds--inf",
+        ),
+        pytest.param(
+            ("--max-ev-shift", "nan"),
+            "must be a finite number",
+            id="max-ev-shift-nan",
+        ),
+        pytest.param(
+            ("--max-ev-shift", "inf"),
+            "must be a finite number",
+            id="max-ev-shift-inf",
+        ),
+        pytest.param(
+            ("--max-ev-shift=-inf",),
+            "must be a finite number",
+            id="max-ev-shift--inf",
+        ),
+        pytest.param(("--fps", "nan"), "must be a finite number", id="fps-nan"),
+        pytest.param(("--fps", "inf"), "must be a finite number", id="fps-inf"),
+        pytest.param(("--fps=-inf",), "must be a finite number", id="fps--inf"),
+        pytest.param(
+            ("--timestamp-scale", "nan"),
+            "must be a finite number",
+            id="timestamp-scale-nan",
+        ),
+        pytest.param(
+            ("--timestamp-scale", "inf"),
+            "must be a finite number",
+            id="timestamp-scale-inf",
+        ),
+        pytest.param(
+            ("--timestamp-scale=-inf",),
+            "must be a finite number",
+            id="timestamp-scale--inf",
+        ),
+        pytest.param(
+            ("--dial-scale", "nan"),
+            "must be a finite number",
+            id="dial-scale-nan",
+        ),
+        pytest.param(
+            ("--dial-scale", "inf"),
+            "must be a finite number",
+            id="dial-scale-inf",
+        ),
+        pytest.param(
+            ("--dial-scale=-inf",),
+            "must be a finite number",
+            id="dial-scale--inf",
+        ),
+    ],
+)
+def test_non_finite_float_flags_raise_cli_validation_error(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    error_fragment: str,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    with pytest.raises(CliValidationError, match=error_fragment) as error_info:
+        parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert error_info.value.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("raw_resolution", "expected_resolution_spec"),
+    [
+        pytest.param("720p", ResolutionSpec(preset=ResolutionPreset.P720), id="720p"),
+        pytest.param("1080p", ResolutionSpec(preset=ResolutionPreset.P1080), id="1080p"),
+        pytest.param("1440p", ResolutionSpec(preset=ResolutionPreset.P1440), id="1440p"),
+        pytest.param("4k", ResolutionSpec(preset=ResolutionPreset.P4K), id="4k"),
+        pytest.param("original", ResolutionSpec(preset=ResolutionPreset.ORIGINAL), id="original"),
+        pytest.param(
+            "1920x1080",
+            ResolutionSpec(explicit_dimensions=FrameDimensions(width=1920, height=1080)),
+            id="explicit-1080p",
+        ),
+        pytest.param(
+            "2x6",
+            ResolutionSpec(explicit_dimensions=FrameDimensions(width=2, height=6)),
+            id="explicit-even-minimum",
+        ),
+    ],
+)
+def test_resolution_flag_maps_to_resolution_spec(
+    tmp_path: pathlib.Path,
+    raw_resolution: str,
+    expected_resolution_spec: ResolutionSpec,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args(
+        [str(input_dir), "-o", str(output_path), "--resolution", raw_resolution]
+    )
+
+    assert config.output.resolution_spec == expected_resolution_spec
+
+
+@pytest.mark.parametrize(
+    ("raw_duration", "expected_duration"),
+    [
+        pytest.param("300", datetime.timedelta(seconds=300), id="bare-integer-seconds"),
+        pytest.param("0.5", datetime.timedelta(seconds=0.5), id="bare-decimal-seconds"),
+        pytest.param("30s", datetime.timedelta(seconds=30), id="seconds-suffix"),
+        pytest.param("1.5m", datetime.timedelta(minutes=1.5), id="minutes-suffix"),
+        pytest.param("2h", datetime.timedelta(hours=2), id="hours-suffix"),
+        pytest.param(
+            "0.000001",
+            datetime.timedelta(microseconds=1),
+            id="one-microsecond-minimum",
+        ),
+    ],
+)
+def test_parse_cadence_duration_accepts_documented_forms(
+    raw_duration: str,
+    expected_duration: datetime.timedelta,
+) -> None:
+    assert parse_cadence_duration(raw_duration) == expected_duration
+
+
+@pytest.mark.parametrize(
+    ("raw_duration",),
+    [
+        pytest.param("0", id="zero"),
+        pytest.param("-5", id="negative"),
+        pytest.param("nan", id="nan"),
+        pytest.param("inf", id="inf"),
+        pytest.param("5x", id="unknown-suffix"),
+        pytest.param("", id="empty"),
+        pytest.param("1h30m", id="multiple-suffixes"),
+        pytest.param("1m30", id="suffix-before-trailing-number"),
+        pytest.param("0.0000004", id="rounds-to-zero-timedelta"),
+        pytest.param("1e3", id="scientific-notation"),
+        pytest.param("1e308", id="scientific-notation-rejected-by-pattern"),
+        pytest.param("86400000000000", id="seconds-above-timedelta-max"),
+        pytest.param("999999999999999h", id="hours-above-timedelta-max"),
+        pytest.param("1_000", id="underscore"),
+        pytest.param(" 300", id="leading-whitespace"),
+        pytest.param("300 ", id="trailing-whitespace"),
+        pytest.param("3 00", id="internal-whitespace"),
+        pytest.param("+300", id="leading-plus"),
+        pytest.param(".5", id="missing-leading-digit"),
+        pytest.param("5.", id="missing-trailing-digit"),
+    ],
+)
+def test_parse_cadence_duration_rejects_invalid_forms(raw_duration: str) -> None:
+    with pytest.raises(CliValidationError) as error_info:
+        parse_cadence_duration(raw_duration)
+
+    assert error_info.value.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("raw_resolution",),
+    [
+        pytest.param("3x2", id="odd-width"),
+        pytest.param("2x3", id="odd-height"),
+        pytest.param("0x100", id="zero-width"),
+        pytest.param("100x0", id="zero-height"),
+        pytest.param("1x1", id="below-even-minimum"),
+        pytest.param("abc", id="non-numeric"),
+        pytest.param("100", id="missing-separator"),
+        pytest.param("100x200x300", id="extra-separator"),
+        pytest.param("-2x100", id="negative-width"),
+        pytest.param("2x-100", id="negative-height"),
+        pytest.param("+100x200", id="leading-plus"),
+        pytest.param(" 100x200", id="leading-whitespace"),
+        pytest.param("100x200 ", id="trailing-whitespace"),
+        pytest.param("100x 200", id="internal-whitespace"),
+        pytest.param("100_x200", id="underscore"),
+        pytest.param("100x200.0", id="decimal-height"),
+        pytest.param(".5x100", id="missing-leading-digit"),
+        pytest.param("1e3x100", id="scientific-notation"),
+    ],
+)
+def test_parse_resolution_spec_rejects_invalid_specs(raw_resolution: str) -> None:
+    with pytest.raises(CliValidationError) as error_info:
+        parse_resolution_spec(raw_resolution)
+
+    assert error_info.value.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("extra_args",),
+    [
+        pytest.param(("--gap-multiplier", "1.0"), id="gap-multiplier-at-one"),
+        pytest.param(("--gap-slate-seconds", "0"), id="gap-slate-seconds-zero"),
+        pytest.param(("--max-ev-shift", "-0.1"), id="max-ev-shift-negative"),
+        pytest.param(("--fps", "0"), id="fps-zero"),
+        pytest.param(("--timestamp-scale", "0"), id="timestamp-scale-zero"),
+        pytest.param(("--dial-scale", "-1"), id="dial-scale-negative"),
+        pytest.param(("--crf", "52"), id="crf-above-range"),
+        pytest.param(("--crf", "-1"), id="crf-below-range"),
+    ],
+)
+def test_out_of_range_numeric_flags_raise_cli_validation_error(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    with pytest.raises(CliValidationError):
+        parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_gap_multiplier", "expected_max_ev_shift", "expected_crf"),
+    [
+        pytest.param(("--gap-multiplier", "1.01"), 1.01, 4.0, 23, id="gap-multiplier-just-above"),
+        pytest.param(("--max-ev-shift", "0"), 1.5, 0.0, 23, id="max-ev-shift-at-zero"),
+        pytest.param(("--crf", "0"), 1.5, 4.0, 0, id="crf-lower-bound"),
+        pytest.param(("--crf", "51"), 1.5, 4.0, 51, id="crf-upper-bound"),
+    ],
+)
+def test_accepted_numeric_boundaries_map_to_config(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    expected_gap_multiplier: float,
+    expected_max_ev_shift: float,
+    expected_crf: int,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert config.gaps.gap_multiplier == expected_gap_multiplier
+    assert config.exposure.max_ev_shift == expected_max_ev_shift
+    assert config.output.encoding.crf == expected_crf
+
+
+@pytest.mark.parametrize(
+    ("argv_template", "input_directory_name", "create_input", "input_is_file", "error_fragment"),
+    [
+        pytest.param(
+            ("{input}", "--unknown-flag"),
+            "photos",
+            True,
+            False,
+            "unrecognized arguments",
+            id="unknown-flag",
+        ),
+        pytest.param(
+            ("{input}", "--gap-mode", "sometimes"),
+            "photos",
+            True,
+            False,
+            "invalid choice",
+            id="invalid-enum-value",
+        ),
+        pytest.param(
+            (),
+            None,
+            False,
+            False,
+            r"required.*<input_dir>",
+            id="missing-input-directory",
+        ),
+        pytest.param(
+            ("{input}", "--dry-run"),
+            "does-not-exist",
+            False,
+            False,
+            "input directory does not exist",
+            id="nonexistent-input-directory",
+        ),
+        pytest.param(
+            ("{input}", "--dry-run"),
+            "photos.jpg",
+            True,
+            True,
+            "input path must be a directory",
+            id="input-path-is-file",
+        ),
+        pytest.param(
+            ("{input}",),
+            "photos",
+            True,
+            False,
+            "--output is required unless --dry-run",
+            id="missing-output-without-dry-run",
+        ),
+    ],
+)
+def test_parse_cli_args_rejects_invalid_input_and_flags(
+    tmp_path: pathlib.Path,
+    argv_template: tuple[str, ...],
+    input_directory_name: str | None,
+    create_input: bool,
+    input_is_file: bool,
+    error_fragment: str,
+) -> None:
+    input_path = tmp_path / input_directory_name if input_directory_name is not None else None
+    if input_path is not None and create_input:
+        if input_is_file:
+            input_path.write_text("")
+        else:
+            input_path.mkdir()
+    argv = [fragment.format(input=input_path) for fragment in argv_template]
+
+    with pytest.raises(CliValidationError, match=error_fragment) as error_info:
+        parse_cli_args(argv)
+
+    assert error_info.value.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("raw_input_dir",),
+    [
+        pytest.param("", id="empty-string"),
+        pytest.param("   ", id="whitespace-only"),
+    ],
+)
+def test_empty_input_dir_is_rejected(raw_input_dir: str) -> None:
+    with pytest.raises(
+        CliValidationError,
+        match="<input_dir> must not be empty",
+    ) as error_info:
+        parse_cli_args([raw_input_dir])
+
+    assert error_info.value.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    (
+        "argv_template",
+        "output_directory_name",
+        "output_is_directory",
+        "output_is_file",
+        "error_fragment",
+    ),
+    [
+        pytest.param(
+            ("{input}", "-o", "{output}"),
+            "output-dir",
+            True,
+            False,
+            "must not be an existing directory",
+            id="output-path-is-directory",
+        ),
+        pytest.param(
+            ("{input}", "-o", "{output}", "--overwrite"),
+            "output-dir",
+            True,
+            False,
+            "must not be an existing directory",
+            id="output-directory-with-overwrite",
+        ),
+        pytest.param(
+            ("{input}", "-o", "{output}"),
+            "missing/timelapse.mp4",
+            False,
+            False,
+            "parent directory does not exist",
+            id="output-parent-missing",
+        ),
+        pytest.param(
+            ("{input}", "-o", "{output}"),
+            "timelapse.mp4",
+            False,
+            True,
+            "already exists; pass --overwrite",
+            id="existing-output-without-overwrite",
+        ),
+    ],
+)
+def test_parse_cli_args_rejects_invalid_output_destination(
+    tmp_path: pathlib.Path,
+    argv_template: tuple[str, ...],
+    output_directory_name: str,
+    output_is_directory: bool,
+    output_is_file: bool,
+    error_fragment: str,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / output_directory_name
+    if output_is_directory:
+        output_path.mkdir()
+    if output_is_file:
+        output_path.write_text("existing video")
+    argv = [fragment.format(input=input_dir, output=output_path) for fragment in argv_template]
+
+    with pytest.raises(CliValidationError, match=error_fragment) as error_info:
+        parse_cli_args(argv)
+
+    assert error_info.value.exit_code == 2
+
+
+def test_existing_output_with_overwrite_is_accepted(tmp_path: pathlib.Path) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+    output_path.write_text("existing video")
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), "--overwrite"])
+
+    assert config.output.output_path == output_path
+    assert config.output.overwrite is True
+
+
+@pytest.mark.parametrize(
+    ("argv_template", "create_output_file", "expected_overwrite", "expected_dry_run"),
+    [
+        pytest.param(
+            ("{input}", "--output", "{output}"),
+            False,
+            False,
+            False,
+            id="valid-destination",
+        ),
+        pytest.param(
+            ("{input}", "--output", "{output}", "--overwrite"),
+            True,
+            True,
+            False,
+            id="existing-file-with-overwrite",
+        ),
+        pytest.param(
+            ("--dry-run", "--output", "{output}", "{input}"),
+            True,
+            False,
+            True,
+            id="dry-run-with-existing-output-file",
+        ),
+    ],
+)
+def test_long_output_flag_is_accepted(
+    tmp_path: pathlib.Path,
+    argv_template: tuple[str, ...],
+    create_output_file: bool,
+    expected_overwrite: bool,
+    expected_dry_run: bool,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+    if create_output_file:
+        output_path.write_text("existing video")
+    argv = [fragment.format(input=input_dir, output=output_path) for fragment in argv_template]
+
+    config = parse_cli_args(argv)
+
+    assert config.output.output_path == output_path
+    assert config.output.overwrite is expected_overwrite
+    assert config.scan.dry_run is expected_dry_run
+
+
+@pytest.mark.parametrize(
+    (
+        "argv_template",
+        "output_directory_name",
+        "output_is_directory",
+        "output_is_file",
+        "error_fragment",
+    ),
+    [
+        pytest.param(
+            ("{input}", "--output", "{output}"),
+            "output-dir",
+            True,
+            False,
+            "must not be an existing directory",
+            id="existing-directory",
+        ),
+        pytest.param(
+            ("{input}", "--output", "{output}"),
+            "missing/timelapse.mp4",
+            False,
+            False,
+            "parent directory does not exist",
+            id="missing-parent",
+        ),
+        pytest.param(
+            ("{input}", "--output", "{output}"),
+            "timelapse.mp4",
+            False,
+            True,
+            "already exists; pass --overwrite",
+            id="existing-file-without-overwrite",
+        ),
+    ],
+)
+def test_long_output_flag_raises_cli_validation_error(
+    tmp_path: pathlib.Path,
+    argv_template: tuple[str, ...],
+    output_directory_name: str,
+    output_is_directory: bool,
+    output_is_file: bool,
+    error_fragment: str,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / output_directory_name
+    if output_is_directory:
+        output_path.mkdir()
+    if output_is_file:
+        output_path.write_text("existing video")
+    argv = [fragment.format(input=input_dir, output=output_path) for fragment in argv_template]
+
+    with pytest.raises(CliValidationError, match=error_fragment) as error_info:
+        parse_cli_args(argv)
+
+    assert error_info.value.exit_code == 2
+
+
+def test_output_parent_that_is_a_file_names_the_actual_problem(
+    tmp_path: pathlib.Path,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    parent_file = tmp_path / "not-a-directory"
+    parent_file.write_text("")
+    output_path = parent_file / "timelapse.mp4"
+
+    with pytest.raises(CliValidationError, match="not a directory"):
+        parse_cli_args([str(input_dir), "-o", str(output_path)])
