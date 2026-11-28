@@ -1,6 +1,5 @@
 """Verify the installed package, its type marker, and its console script."""
 
-import collections.abc
 import importlib
 import importlib.metadata
 import pathlib
@@ -14,17 +13,26 @@ PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize(
-    ("argv", "expected_exit_code"),
+    "argv",
     [
-        pytest.param(None, 0, id="no-arguments"),
-        pytest.param([], 0, id="empty-argument-list"),
+        pytest.param([], id="empty-argument-list"),
     ],
 )
-def test_main_returns_success_for_missing_or_empty_arguments(
-    argv: collections.abc.Sequence[str] | None,
-    expected_exit_code: int,
-) -> None:
-    assert main(argv) == expected_exit_code
+def test_main_returns_usage_error_exit_code(argv: list[str]) -> None:
+    assert main(argv) == 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(["--help"], id="help-option"),
+    ],
+)
+def test_help_exits_through_argparse_with_success(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main(argv)
+
+    assert exit_info.value.code == 0
 
 
 @pytest.mark.parametrize(
