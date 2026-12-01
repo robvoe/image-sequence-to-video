@@ -754,6 +754,62 @@ def test_split_dominant_group_beyond_exact_tolerance(
             ],
             id="two-non-target-groups-warn-once-each",
         ),
+        pytest.param(
+            (
+                SourceImageRecord(
+                    path=pathlib.Path("/photos/0800.jpg"),
+                    relative_posix_path="0800.jpg",
+                    capture_local_time=datetime.datetime(2024, 5, 1, 8, 0),
+                    oriented_dimensions=FrameDimensions(width=1000, height=1000),
+                ),
+                SourceImageRecord(
+                    path=pathlib.Path("/photos/0801.jpg"),
+                    relative_posix_path="0801.jpg",
+                    capture_local_time=datetime.datetime(2024, 5, 1, 8, 1),
+                    oriented_dimensions=FrameDimensions(width=996, height=1000),
+                ),
+                SourceImageRecord(
+                    path=pathlib.Path("/photos/0802.jpg"),
+                    relative_posix_path="0802.jpg",
+                    capture_local_time=datetime.datetime(2024, 5, 1, 8, 2),
+                    oriented_dimensions=FrameDimensions(width=1003, height=1000),
+                ),
+            ),
+            ResolutionSpec(preset=ResolutionPreset.P720),
+            [
+                "aspect-ratio group 996x1000: 0801.jpg (996x1000)",
+            ],
+            [
+                "Source Images deviating from the target aspect ratio 1.0030 "
+                "by more than 0.5% in aspect-ratio group 996x1000: 1",
+            ],
+            id="dominant-group-preset-straddle-names-the-padded-996x1000-frame",
+        ),
+        pytest.param(
+            (
+                SourceImageRecord(
+                    path=pathlib.Path("/photos/0800.jpg"),
+                    relative_posix_path="0800.jpg",
+                    capture_local_time=datetime.datetime(2024, 5, 1, 8, 0),
+                    oriented_dimensions=FrameDimensions(width=1500, height=1000),
+                ),
+                SourceImageRecord(
+                    path=pathlib.Path("/photos/0801.jpg"),
+                    relative_posix_path="0801.jpg",
+                    capture_local_time=datetime.datetime(2024, 5, 1, 8, 1),
+                    oriented_dimensions=FrameDimensions(width=3015, height=2000),
+                ),
+            ),
+            ResolutionSpec(explicit_dimensions=FrameDimensions(width=1510, height=1000)),
+            [
+                "aspect-ratio group 1500x1000: 0800.jpg (1500x1000)",
+            ],
+            [
+                "Source Images deviating from the target aspect ratio 1.5100 "
+                "by more than 0.5% in aspect-ratio group 1500x1000: 1",
+            ],
+            id="explicit-canvas-straddle-names-the-padded-1500x1000-frame",
+        ),
     ],
 )
 def test_emit_one_warning_per_non_target_aspect_ratio_group(
@@ -1288,7 +1344,7 @@ def test_report_mismatched_indices_zero_based(
 
 
 @pytest.mark.parametrize(
-    ("records", "resolution_spec", "mismatch_policy"),
+    ("records", "resolution_spec", "mismatch_policy", "expected_message_pattern"),
     [
         pytest.param(
             (
@@ -1307,7 +1363,34 @@ def test_report_mismatched_indices_zero_based(
             ),
             ResolutionSpec(preset=ResolutionPreset.P720),
             AspectMismatchPolicy.FAIL,
+            (
+                r"Source Images deviating from the target aspect ratio 1\.5000 "
+                r"by more than 0\.5%: 1; "
+            ),
             id="one-deviating-source-image-aborts-the-run",
+        ),
+        pytest.param(
+            (
+                SourceImageRecord(
+                    path=pathlib.Path("/photos/0800.jpg"),
+                    relative_posix_path="0800.jpg",
+                    capture_local_time=datetime.datetime(2024, 5, 1, 8, 0),
+                    oriented_dimensions=FrameDimensions(width=1500, height=1000),
+                ),
+                SourceImageRecord(
+                    path=pathlib.Path("/photos/0801.jpg"),
+                    relative_posix_path="0801.jpg",
+                    capture_local_time=datetime.datetime(2024, 5, 1, 8, 1),
+                    oriented_dimensions=FrameDimensions(width=3000, height=2000),
+                ),
+            ),
+            ResolutionSpec(explicit_dimensions=FrameDimensions(width=1000, height=690)),
+            AspectMismatchPolicy.FAIL,
+            (
+                r"Source Images deviating from the target aspect ratio 1\.4493 "
+                r"by more than 0\.5%: 2; "
+            ),
+            id="explicit-canvas-outside-the-tolerance-aborts-every-member",
         ),
     ],
 )
@@ -1315,14 +1398,9 @@ def test_raise_aspect_mismatch_under_fail_policy(
     records: tuple[SourceImageRecord, ...],
     resolution_spec: ResolutionSpec,
     mismatch_policy: AspectMismatchPolicy,
+    expected_message_pattern: str,
 ) -> None:
-    with pytest.raises(
-        AspectMismatchError,
-        match=(
-            r"Source Images deviating from the target aspect ratio 1\.5000 "
-            r"by more than 0\.5%: 1; "
-        ),
-    ):
+    with pytest.raises(AspectMismatchError, match=expected_message_pattern):
         resolve_aspect_and_dimensions(records, resolution_spec, mismatch_policy)
 
 

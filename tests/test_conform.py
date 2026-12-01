@@ -1,12 +1,14 @@
-"""Verify aspect-ratio conforming and per-frame resizing onto the output canvas."""
+"""Verify aspect-ratio conforming, backdrop rendering, and per-frame resizing."""
 
 import PIL.Image
+import PIL.ImageFilter
 import PIL.ImageOps
 import pytest
 
+from i2v import _conform
 from i2v._conform import conform_and_resize_frame
 from i2v._errors import AspectMismatchError
-from i2v._models import AspectMismatchPolicy, FrameDimensions
+from i2v._models import AspectMismatchPolicy, FrameDimensions, PadConfig, PadMode
 
 
 @pytest.mark.parametrize(
@@ -70,7 +72,7 @@ def test_convert_grayscale_source_to_eight_bit_rgb() -> None:
     result = conform_and_resize_frame(source_image, target_dimensions, AspectMismatchPolicy.PAD)
 
     assert result.mode == "RGB"
-    assert result.getpixel((5, 2)) == (200, 200, 200)
+    assert result.getpixel((5, 4)) == (200, 200, 200)
 
 
 @pytest.mark.parametrize(
@@ -99,7 +101,7 @@ def test_convert_grayscale_source_to_eight_bit_rgb() -> None:
         ),
     ],
 )
-def test_pad_fill_centred_opaque_black_bars(
+def test_pad_color_fill_centred_opaque_black_bars(
     source_size: tuple[int, int],
     canvas_size: tuple[int, int],
     black_bar_rects: tuple[tuple[int, int, int, int], ...],
@@ -108,11 +110,192 @@ def test_pad_fill_centred_opaque_black_bars(
     source_image = PIL.Image.new("RGB", source_size, (128, 128, 128))
     target_dimensions = FrameDimensions(width=canvas_size[0], height=canvas_size[1])
 
-    result = conform_and_resize_frame(source_image, target_dimensions, AspectMismatchPolicy.PAD)
+    result = conform_and_resize_frame(
+        source_image,
+        target_dimensions,
+        AspectMismatchPolicy.PAD,
+        pad_config=PadConfig(mode=PadMode.COLOR, color_rgb=(0, 0, 0)),
+    )
 
     for black_bar_rect in black_bar_rects:
         assert result.crop(black_bar_rect).getextrema() == ((0, 0), (0, 0), (0, 0))
     assert result.crop(content_rect).getextrema() == ((128, 128), (128, 128), (128, 128))
+
+
+@pytest.mark.parametrize(
+    ("source_size", "canvas_size", "bar_rects", "color_rgb"),
+    [
+        pytest.param(
+            (20, 20),
+            (40, 20),
+            ((0, 0, 10, 20), (30, 0, 40, 20)),
+            (17, 34, 51),
+            id="custom-colour-side-bars-around-square",
+        ),
+        pytest.param(
+            (20, 20),
+            (20, 40),
+            ((0, 0, 20, 10), (0, 30, 20, 40)),
+            (250, 200, 129),
+            id="custom-colour-top-and-bottom-bars",
+        ),
+    ],
+)
+def test_pad_color_fill_bars_with_exactly_the_configured_colour(
+    source_size: tuple[int, int],
+    canvas_size: tuple[int, int],
+    bar_rects: tuple[tuple[int, int, int, int], ...],
+    color_rgb: tuple[int, int, int],
+) -> None:
+    source_image = PIL.Image.new("RGB", source_size, (128, 128, 128))
+    target_dimensions = FrameDimensions(width=canvas_size[0], height=canvas_size[1])
+    red, green, blue = color_rgb
+
+    result = conform_and_resize_frame(
+        source_image,
+        target_dimensions,
+        AspectMismatchPolicy.PAD,
+        pad_config=PadConfig(mode=PadMode.COLOR, color_rgb=color_rgb),
+    )
+
+    for bar_rect in bar_rects:
+        assert result.crop(bar_rect).getextrema() == ((red, red), (green, green), (blue, blue))
+
+
+def test_pad_blur_backdrop_darkens_a_bright_frame_to_the_overlay_scrim_level() -> None:
+    source_image = PIL.Image.new("RGB", (20, 20), (255, 255, 255))
+    target_dimensions = FrameDimensions(width=40, height=20)
+
+    result = conform_and_resize_frame(source_image, target_dimensions, AspectMismatchPolicy.PAD)
+
+    assert result.crop((0, 0, 10, 20)).getextrema() == ((95, 95), (95, 95), (95, 95))
+    assert result.crop((30, 0, 40, 20)).getextrema() == ((95, 95), (95, 95), (95, 95))
+    assert result.crop((10, 0, 30, 20)).getextrema() == ((255, 255), (255, 255), (255, 255))
+
+
+@pytest.mark.parametrize(
+    ("source_size", "canvas_size", "fitted_size", "cover_size", "blur_radius_units"),
+    [
+        pytest.param((30, 30), (64, 48), (48, 48), (8, 6), 3, id="square-into-landscape-canvas"),
+        pytest.param((40, 20), (30, 60), (30, 15), (3, 7), 2, id="landscape-into-tall-canvas"),
+        pytest.param(
+            (12, 6), (6, 8), (6, 3), (1, 1), 1, id="tiny-canvas-floors-cover-and-blur-radius"
+        ),
+        # 0.06 * 75 = 4.5 is an exact tie, and Python's `round` resolves half-way ties
+        # half-to-even, so this canvas deliberately takes 4 units (0.5 px) rather than 5.
+        pytest.param(
+            (75, 75),
+            (125, 75),
+            (75, 75),
+            (15, 9),
+            4,
+            id="blur-radius-tie-rounds-half-to-even-down",
+        ),
+        # The same tie at 0.06 * 125 = 7.5 rounds half-to-even up to 8 units, which is what
+        # separates that deliberate rounding from truncation.
+        pytest.param(
+            (125, 125),
+            (200, 125),
+            (125, 125),
+            (25, 15),
+            8,
+            id="blur-radius-tie-rounds-half-to-even-up",
+        ),
+        # Only the backdrop proxy's height axis floors to one pixel here; the width stays 12.
+        pytest.param(
+            (7, 7), (100, 7), (7, 7), (12, 1), 1, id="cover-proxy-floors-only-the-height-axis"
+        ),
+    ],
+)
+def test_pad_blur_backdrop_matches_an_independently_computed_recipe(
+    source_size: tuple[int, int],
+    canvas_size: tuple[int, int],
+    fitted_size: tuple[int, int],
+    cover_size: tuple[int, int],
+    blur_radius_units: int,
+) -> None:
+    source_image = PIL.Image.new("RGB", source_size)
+    # One smooth gradient, one modulo fringe, and one two-pixel block checkerboard: a
+    # smooth-only source leaves a wrong backdrop recipe only one or two levels away, where
+    # a lucky rounding could hide it.
+    source_image.putdata(
+        [
+            (
+                x * 255 // (source_size[0] - 1),
+                (x * 7 + y * 13) % 256,
+                255 if (x // 2 + y // 2) % 2 else 24,
+            )
+            for y in range(source_size[1])
+            for x in range(source_size[0])
+        ]
+    )
+    target_dimensions = FrameDimensions(width=canvas_size[0], height=canvas_size[1])
+
+    result = conform_and_resize_frame(source_image, target_dimensions, AspectMismatchPolicy.PAD)
+
+    fitted_image = source_image.resize(fitted_size, PIL.Image.Resampling.LANCZOS)
+    cover_image = PIL.ImageOps.fit(
+        fitted_image,
+        cover_size,
+        method=PIL.Image.Resampling.BILINEAR,
+        centering=(0.5, 0.5),
+    )
+    blurred_cover = cover_image.filter(PIL.ImageFilter.GaussianBlur(radius=blur_radius_units / 8))
+    darkened_cover = blurred_cover.point(
+        [round(channel_value * 95 / 255) for channel_value in range(256)] * 3
+    )
+    expected_image = darkened_cover.resize(canvas_size, PIL.Image.Resampling.BILINEAR)
+    expected_image.paste(
+        fitted_image,
+        ((canvas_size[0] - fitted_size[0]) // 2, (canvas_size[1] - fitted_size[1]) // 2),
+    )
+
+    assert result.tobytes() == expected_image.tobytes()
+
+
+@pytest.mark.parametrize(
+    ("mismatch_policy", "pad_config"),
+    [
+        pytest.param(
+            AspectMismatchPolicy.PAD,
+            PadConfig(),
+            id="default-blur-backdrop",
+        ),
+        pytest.param(
+            AspectMismatchPolicy.PAD,
+            PadConfig(mode=PadMode.COLOR, color_rgb=(12, 34, 56)),
+            id="custom-colour-backdrop",
+        ),
+        pytest.param(
+            AspectMismatchPolicy.FAIL,
+            PadConfig(mode=PadMode.BLUR, color_rgb=(12, 34, 56)),
+            id="fail-policy",
+        ),
+    ],
+)
+def test_full_canvas_frame_never_constructs_a_backdrop(
+    monkeypatch: pytest.MonkeyPatch,
+    mismatch_policy: AspectMismatchPolicy,
+    pad_config: PadConfig,
+) -> None:
+    def reject_backdrop_construction(*_args: object, **_kwargs: object) -> PIL.Image.Image:
+        raise AssertionError("a frame that fills the canvas needs no backdrop")
+
+    monkeypatch.setattr(_conform, "_build_blurred_backdrop", reject_backdrop_construction)
+    monkeypatch.setattr(_conform, "_solid_canvas", reject_backdrop_construction)
+    source_image = PIL.Image.new("RGB", (200, 100), (40, 80, 120))
+    target_dimensions = FrameDimensions(width=200, height=100)
+
+    result = conform_and_resize_frame(
+        source_image,
+        target_dimensions,
+        mismatch_policy,
+        pad_config=pad_config,
+    )
+
+    assert (
+        result.tobytes() == source_image.resize((200, 100), PIL.Image.Resampling.LANCZOS).tobytes()
+    )
 
 
 def test_crop_keep_centre_quadrants_and_drop_outer_bands() -> None:
@@ -260,7 +443,7 @@ def test_conform_never_tilts_a_vertical_line(
         pytest.param((249, 125), id="ratio-within-half-a-percent"),
     ],
 )
-def test_fail_within_tolerance_matches_pad_output_byte_for_byte(
+def test_fail_within_tolerance_conforms_like_solid_black_color_pad(
     source_size: tuple[int, int],
 ) -> None:
     source_image = PIL.Image.new("RGB", source_size, (90, 140, 200))
@@ -269,9 +452,75 @@ def test_fail_within_tolerance_matches_pad_output_byte_for_byte(
     fail_result = conform_and_resize_frame(
         source_image, target_dimensions, AspectMismatchPolicy.FAIL
     )
-    pad_result = conform_and_resize_frame(source_image, target_dimensions, AspectMismatchPolicy.PAD)
+    black_pad_result = conform_and_resize_frame(
+        source_image,
+        target_dimensions,
+        AspectMismatchPolicy.PAD,
+        pad_config=PadConfig(mode=PadMode.COLOR, color_rgb=(0, 0, 0)),
+    )
 
-    assert fail_result.tobytes() == pad_result.tobytes()
+    assert fail_result.tobytes() == black_pad_result.tobytes()
+
+
+@pytest.mark.parametrize(
+    ("source_size", "canvas_size", "fitted_size", "reference_aspect_ratio"),
+    [
+        pytest.param(
+            (201, 300),
+            (200, 300),
+            (200, 299),
+            None,
+            id="exactly-half-a-percent-wider-than-canvas-ratio",
+        ),
+        pytest.param(
+            (3015, 300),
+            (3000, 300),
+            (3000, 299),
+            None,
+            id="exactly-half-a-percent-wider-than-ten-to-one-canvas-ratio",
+        ),
+        pytest.param(
+            (201, 300),
+            (200, 300),
+            (200, 299),
+            200 / 300,
+            id="exactly-half-a-percent-wider-than-explicit-reference-ratio",
+        ),
+        pytest.param(
+            (3015, 300),
+            (3000, 300),
+            (3000, 299),
+            3000 / 300,
+            id="exactly-half-a-percent-wider-than-explicit-ten-to-one-ratio",
+        ),
+    ],
+)
+def test_fail_accepts_the_exact_half_percent_boundary_and_ignores_pad_config(
+    source_size: tuple[int, int],
+    canvas_size: tuple[int, int],
+    fitted_size: tuple[int, int],
+    reference_aspect_ratio: float | None,
+) -> None:
+    source_image = PIL.Image.new("RGB", source_size, (240, 180, 60))
+    target_dimensions = FrameDimensions(width=canvas_size[0], height=canvas_size[1])
+    bar_rect = (0, canvas_size[1] - 1, canvas_size[0], canvas_size[1])
+
+    result = conform_and_resize_frame(
+        source_image,
+        target_dimensions,
+        AspectMismatchPolicy.FAIL,
+        pad_config=PadConfig(mode=PadMode.BLUR, color_rgb=(0, 60, 120)),
+        reference_aspect_ratio=reference_aspect_ratio,
+    )
+
+    expected_image = PIL.Image.new("RGB", canvas_size, (0, 0, 0))
+    expected_image.paste(
+        PIL.Image.new("RGB", fitted_size, (240, 180, 60)),
+        ((canvas_size[0] - fitted_size[0]) // 2, (canvas_size[1] - fitted_size[1]) // 2),
+    )
+    assert result.size == canvas_size
+    assert result.tobytes() == expected_image.tobytes()
+    assert result.crop(bar_rect).getextrema() == ((0, 0), (0, 0), (0, 0))
 
 
 @pytest.mark.parametrize(
@@ -305,6 +554,20 @@ def test_fail_within_tolerance_matches_pad_output_byte_for_byte(
             r"2\.0000",
             id="point-seven-percent-deviation-into-two-to-one-canvas",
         ),
+        pytest.param(
+            (202, 300),
+            (200, 300),
+            r"0\.6733",
+            r"0\.6667",
+            id="just-beyond-half-a-percent-of-two-to-three-canvas",
+        ),
+        pytest.param(
+            (3016, 300),
+            (3000, 300),
+            r"10\.0533",
+            r"10\.0000",
+            id="just-beyond-half-a-percent-of-ten-to-one-canvas",
+        ),
     ],
 )
 def test_fail_reject_comparing_observed_and_reference_ratio(
@@ -326,6 +589,50 @@ def test_fail_reject_comparing_observed_and_reference_ratio(
         conform_and_resize_frame(source_image, target_dimensions, AspectMismatchPolicy.FAIL)
 
 
+@pytest.mark.parametrize(
+    ("source_size", "canvas_size", "observed_pattern", "reference_pattern"),
+    [
+        pytest.param(
+            (202, 300),
+            (200, 300),
+            r"0\.6733",
+            r"0\.6667",
+            id="just-beyond-half-a-percent-of-explicit-two-to-three-ratio",
+        ),
+        pytest.param(
+            (3016, 300),
+            (3000, 300),
+            r"10\.0533",
+            r"10\.0000",
+            id="just-beyond-half-a-percent-of-explicit-ten-to-one-ratio",
+        ),
+    ],
+)
+def test_fail_reject_just_beyond_tolerance_against_an_explicit_reference_ratio(
+    source_size: tuple[int, int],
+    canvas_size: tuple[int, int],
+    observed_pattern: str,
+    reference_pattern: str,
+) -> None:
+    source_image = PIL.Image.new("RGB", source_size, (10, 20, 30))
+    target_dimensions = FrameDimensions(width=canvas_size[0], height=canvas_size[1])
+    reference_aspect_ratio = target_dimensions.aspect_ratio
+
+    with pytest.raises(
+        AspectMismatchError,
+        match=(
+            rf"^image aspect ratio {observed_pattern} deviates from the reference aspect ratio "
+            rf"{reference_pattern} by more than 0\.5%"
+        ),
+    ):
+        conform_and_resize_frame(
+            source_image,
+            target_dimensions,
+            AspectMismatchPolicy.FAIL,
+            reference_aspect_ratio=reference_aspect_ratio,
+        )
+
+
 def test_fail_accept_source_matching_reference_despite_canvas_ratio() -> None:
     source_image = PIL.Image.new("RGB", (500, 500), (200, 120, 40))
     target_dimensions = FrameDimensions(width=1280, height=720)
@@ -336,11 +643,16 @@ def test_fail_accept_source_matching_reference_despite_canvas_ratio() -> None:
         AspectMismatchPolicy.FAIL,
         reference_aspect_ratio=1.0,
     )
-    pad_result = conform_and_resize_frame(source_image, target_dimensions, AspectMismatchPolicy.PAD)
+    black_pad_result = conform_and_resize_frame(
+        source_image,
+        target_dimensions,
+        AspectMismatchPolicy.PAD,
+        pad_config=PadConfig(mode=PadMode.COLOR, color_rgb=(0, 0, 0)),
+    )
 
     assert result.size == (1280, 720)
     assert result.mode == "RGB"
-    assert result.tobytes() == pad_result.tobytes()
+    assert result.tobytes() == black_pad_result.tobytes()
 
 
 def test_fail_reject_source_matching_canvas_but_not_reference() -> None:

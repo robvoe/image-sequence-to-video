@@ -35,8 +35,8 @@ RESOLUTION_PRESET_EDGE_LIMITS: dict[ResolutionPreset, FrameDimensions] = {
 }
 # Per-image evidence stays at DEBUG, so WARNING volume never scales with the
 # sequence length; one category per non-target aspect-ratio group gives exactly
-# one WARNING per group. The group's representative `WxH` doubles as the category
-# label because its pixels are what a reader has to match against the canvas.
+# one WARNING per group. The largest-area *padded* member's `WxH` doubles as the
+# category label, so the label always names a frame that really is conformed.
 DIMENSIONS_TEMPLATE = "{width}x{height}"
 MISMATCH_GROUP_CATEGORY_TEMPLATE = "aspect-ratio group {dimensions}"
 MISMATCH_GROUP_WARNING_TEMPLATE = (
@@ -77,7 +77,9 @@ def resolve_aspect_and_dimensions(
     """
     aspect_groups = _group_records_by_aspect_ratio(sorted_records)
     dominant_group = _select_dominant_group(aspect_groups, sorted_records)
-    representative = sorted_records[_select_representative_index(dominant_group, sorted_records)]
+    representative = sorted_records[
+        _select_representative_index(dominant_group.member_indices, sorted_records)
+    ]
     dominant_aspect_ratio = representative.oriented_dimensions.aspect_ratio
     output_dimensions = _resolve_output_dimensions(
         resolution_spec,
@@ -181,14 +183,14 @@ def _max_group_pixel_area(
 
 
 def _select_representative_index(
-    aspect_group: _AspectRatioGroup,
+    member_indices: collections.abc.Sequence[int],
     sorted_records: collections.abc.Sequence[SourceImageRecord],
 ) -> int:
     """Return the largest-area member index, ties broken by the earliest index."""
     # The negated index spells the earliest-record tie-break out instead of relying
     # on the order in which member indices were appended.
     return max(
-        aspect_group.member_indices,
+        member_indices,
         key=lambda index: (sorted_records[index].oriented_dimensions.pixel_area, -index),
     )
 
@@ -324,7 +326,10 @@ def _emit_pad_mismatch_diagnostics(
         )
         if not group_indices:
             continue
-        category = _format_group_category(aspect_group, sorted_records)
+        # Count and dimensions are drawn from the same population — the group's padded
+        # members — so a straddling group can never name a frame the target tolerance
+        # accepted, and `sum(counts)` stays equal to `len(mismatched_indices)`.
+        category = _format_group_category(group_indices, sorted_records)
         for index in group_indices:
             record = sorted_records[index]
             aggregator.record_item(
@@ -336,11 +341,11 @@ def _emit_pad_mismatch_diagnostics(
 
 
 def _format_group_category(
-    aspect_group: _AspectRatioGroup,
+    group_indices: collections.abc.Sequence[int],
     sorted_records: collections.abc.Sequence[SourceImageRecord],
 ) -> str:
-    """Return the category label naming a group by its representative dimensions."""
-    representative_index = _select_representative_index(aspect_group, sorted_records)
+    """Return the category label naming a group by its largest padded member."""
+    representative_index = _select_representative_index(group_indices, sorted_records)
     representative_dimensions = sorted_records[representative_index].oriented_dimensions
     return MISMATCH_GROUP_CATEGORY_TEMPLATE.format(
         dimensions=_format_dimensions(representative_dimensions)
