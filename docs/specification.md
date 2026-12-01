@@ -156,7 +156,7 @@ Pass 2 executes the stateless per-image CPU stages (Decode & Orient, Exposure No
 
 ## 5. Console Streams, Logging & Progress Bars
 
-- **`stdout` vs `stderr` separation**: `stdout` carries exclusively the Pass 1 summary so callers can pipe it cleanly; `i2v`'s default log handler renders all diagnostics (`DEBUG`, `INFO`, `WARNING`, `ERROR`) on `stderr`, and all `tqdm` progress bars render on `stderr` (caller-configured handlers attached to the `"i2v"` logger receive records according to the caller's own configuration).
+- **`stdout` vs `stderr` separation**: `stdout` carries exclusively the Pass 1 summary so callers can pipe it cleanly; all console diagnostics and `tqdm` progress bars render exclusively on `stderr`, never `stdout` (`i2v`'s default `stderr` log handler renders `INFO`, `WARNING`, and `ERROR` records, while caller-configured handlers attached to the `"i2v"` logger receive `DEBUG`, `INFO`, `WARNING`, and `ERROR` records according to the caller's own configuration).
 - **Per-pass `tqdm` progress bars**:
   - Active only when `--no-progress` is `false`, `stderr` is an interactive TTY, and the `"i2v"` package logger has no caller-configured handlers; completely suppressed otherwise (emitting zero progress control characters or carriage returns on redirected output).
   - **Pass 1 bar**: tracks scanned candidate files (`0..N`); auto-clears on completion (`leave=False`) during `--dry-run` so only the summary remains visible, and remains visible at `100%` (`leave=True`) during a full run.
