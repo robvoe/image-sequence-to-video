@@ -7,8 +7,17 @@ import pathlib
 import pytest
 
 from i2v._errors import CliValidationError
-from i2v._models import CaptureWindowRule, FrameDimensions, SourceImageRecord, WindowConfig
+from i2v._models import (
+    MINUTES_PER_DAY,
+    CaptureWindowRule,
+    FrameDimensions,
+    GapMode,
+    SourceImageRecord,
+    WindowConfig,
+)
+from i2v._timeline import analyze_cadence_and_gaps
 from i2v._windows import (
+    MINUTES_PER_WEEK,
     WeeklySchedule,
     build_weekly_schedule,
     integrate_active_schedule,
@@ -1483,7 +1492,8 @@ def test_integrate_active_schedule_measures_only_active_schedule_time(
                 capture_offset=datetime.timedelta(hours=2),
             ),
             ((8760, 8820),),
-            datetime.timedelta(minutes=30),
+            # Spring-forward Sunday has no local 02:00-03:00 hour, so nothing elapses.
+            datetime.timedelta(0),
             id="spring-forward-inside-the-window",
         ),
         pytest.param(
@@ -1526,7 +1536,7 @@ def test_integrate_active_schedule_measures_only_active_schedule_time(
         ),
     ],
 )
-def test_integrate_active_schedule_takes_the_smaller_integral_across_an_offset_change(
+def test_integrate_active_schedule_evaluates_the_offset_change_inside_the_span(
     previous: SourceImageRecord,
     current: SourceImageRecord,
     schedule_intervals: tuple[tuple[int, int], ...],
@@ -1540,6 +1550,239 @@ def test_integrate_active_schedule_takes_the_smaller_integral_across_an_offset_c
     )
 
     assert elapsed == expected_elapsed
+
+
+@pytest.mark.parametrize(
+    ("previous", "current", "schedule_intervals", "expected_elapsed"),
+    [
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/audit-1750.jpg"),
+                relative_posix_path="audit-1750.jpg",
+                capture_local_time=datetime.datetime(2024, 10, 26, 17, 50),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/audit-0800.jpg"),
+                relative_posix_path="audit-0800.jpg",
+                capture_local_time=datetime.datetime(2024, 10, 27, 8, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            DAILY_0800_1800_INTERVALS,
+            datetime.timedelta(minutes=10),
+            id="autumn-fallback-inside-an-excluded-overnight-window",
+        ),
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/multinight-1750.jpg"),
+                relative_posix_path="multinight-1750.jpg",
+                capture_local_time=datetime.datetime(2024, 10, 23, 17, 50),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/multinight-0800.jpg"),
+                relative_posix_path="multinight-0800.jpg",
+                capture_local_time=datetime.datetime(2024, 10, 27, 8, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            DAILY_0800_1800_INTERVALS,
+            datetime.timedelta(hours=30, minutes=10),
+            id="autumn-fallback-inside-excluded-overnight-windows-over-four-nights",
+        ),
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/reverse-spring-0130.jpg"),
+                relative_posix_path="reverse-spring-0130.jpg",
+                capture_local_time=datetime.datetime(2024, 3, 31, 1, 30),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/reverse-spring-0400.jpg"),
+                relative_posix_path="reverse-spring-0400.jpg",
+                capture_local_time=datetime.datetime(2024, 3, 31, 4, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            ((8760, 8820),),
+            datetime.timedelta(0),
+            id="spring-forward-inside-an-active-window",
+        ),
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/reverse-all-day-0130.jpg"),
+                relative_posix_path="reverse-all-day-0130.jpg",
+                capture_local_time=datetime.datetime(2024, 3, 31, 1, 30),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/reverse-all-day-0400.jpg"),
+                relative_posix_path="reverse-all-day-0400.jpg",
+                capture_local_time=datetime.datetime(2024, 3, 31, 4, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            ((8640, 10080),),
+            datetime.timedelta(hours=1, minutes=30),
+            id="spring-forward-outside-an-excluded-window",
+        ),
+        # Minimum phase repeats only weekly; a >1-week span pins the correctness horizon.
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/horizon-prev.jpg"),
+                relative_posix_path="horizon-prev.jpg",
+                capture_local_time=datetime.datetime(2024, 1, 8, 5, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=5),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/horizon-cur.jpg"),
+                relative_posix_path="horizon-cur.jpg",
+                capture_local_time=datetime.datetime(2024, 7, 8, 0, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(0),
+            ),
+            ((0, 9360),),
+            datetime.timedelta(days=168, hours=19),
+            id="split-minimum-in-the-second-half-of-the-first-week",
+        ),
+    ],
+)
+def test_integrate_active_schedule_minimizes_over_the_unobserved_local_clock_transition(
+    previous: SourceImageRecord,
+    current: SourceImageRecord,
+    schedule_intervals: tuple[tuple[int, int], ...],
+    expected_elapsed: datetime.timedelta,
+) -> None:
+    elapsed = integrate_active_schedule(
+        previous,
+        current,
+        WeeklySchedule(intervals=schedule_intervals),
+        windows_configured=True,
+    )
+
+    assert elapsed == expected_elapsed
+
+
+@pytest.mark.parametrize(
+    ("previous", "current", "schedule_intervals"),
+    [
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/bounded-autumn-previous.jpg"),
+                relative_posix_path="bounded-autumn-previous.jpg",
+                capture_local_time=datetime.datetime(2024, 10, 26, 17, 50),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/bounded-autumn-current.jpg"),
+                relative_posix_path="bounded-autumn-current.jpg",
+                capture_local_time=datetime.datetime(2024, 10, 27, 8, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            DAILY_0800_1800_INTERVALS,
+            id="autumn-fallback-pair",
+        ),
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/bounded-spring-previous.jpg"),
+                relative_posix_path="bounded-spring-previous.jpg",
+                capture_local_time=datetime.datetime(2024, 3, 31, 1, 30),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/bounded-spring-current.jpg"),
+                relative_posix_path="bounded-spring-current.jpg",
+                capture_local_time=datetime.datetime(2024, 3, 31, 4, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            ((8640, 10080),),
+            id="spring-forward-pair",
+        ),
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/bounded-naive-previous.jpg"),
+                relative_posix_path="bounded-naive-previous.jpg",
+                capture_local_time=datetime.datetime(2024, 5, 6, 23, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/bounded-naive-current.jpg"),
+                relative_posix_path="bounded-naive-current.jpg",
+                capture_local_time=datetime.datetime(2024, 5, 7, 9, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            ),
+            DAILY_0800_1800_INTERVALS,
+            id="offset-absent-pair",
+        ),
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/bounded-equal-previous.jpg"),
+                relative_posix_path="bounded-equal-previous.jpg",
+                capture_local_time=datetime.datetime(2024, 5, 6, 7, 30),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/bounded-equal-current.jpg"),
+                relative_posix_path="bounded-equal-current.jpg",
+                capture_local_time=datetime.datetime(2024, 5, 6, 18, 30),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            DAILY_0800_1800_INTERVALS,
+            id="equal-offset-pair",
+        ),
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/bounded-multi-week-previous.jpg"),
+                relative_posix_path="bounded-multi-week-previous.jpg",
+                capture_local_time=datetime.datetime(2024, 10, 20, 3, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/bounded-multi-week-current.jpg"),
+                relative_posix_path="bounded-multi-week-current.jpg",
+                capture_local_time=datetime.datetime(2024, 11, 3, 3, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            DAILY_0800_1800_INTERVALS,
+            id="multi-week-pair",
+        ),
+    ],
+)
+def test_integrate_active_schedule_stays_within_the_elapsed_span(
+    previous: SourceImageRecord,
+    current: SourceImageRecord,
+    schedule_intervals: tuple[tuple[int, int], ...],
+) -> None:
+    elapsed = integrate_active_schedule(
+        previous,
+        current,
+        WeeklySchedule(intervals=schedule_intervals),
+        windows_configured=True,
+    )
+    previous_offset = previous.capture_offset
+    current_offset = current.capture_offset
+    if previous_offset is None or current_offset is None:
+        elapsed_span = current.capture_local_time - previous.capture_local_time
+    else:
+        elapsed_span = (current.capture_local_time - current_offset) - (
+            previous.capture_local_time - previous_offset
+        )
+
+    assert datetime.timedelta(0) <= elapsed <= elapsed_span
 
 
 @pytest.mark.parametrize(
@@ -1954,3 +2197,202 @@ def test_integrate_active_schedule_keeps_long_spans_exact(
     )
 
     assert elapsed == expected_elapsed
+
+
+def _oracle_active_minutes_prefix(
+    schedule_intervals: tuple[tuple[int, int], ...],
+) -> list[int]:
+    """Return active-minute prefix sums for each Monday-first week position."""
+    active_minutes = [False] * MINUTES_PER_WEEK
+    for start_minute, end_minute in schedule_intervals:
+        for minute in range(start_minute, end_minute):
+            active_minutes[minute] = True
+    prefix = [0] * (MINUTES_PER_WEEK + 1)
+    for minute, is_active in enumerate(active_minutes):
+        prefix[minute + 1] = prefix[minute] + (1 if is_active else 0)
+    return prefix
+
+
+def _oracle_minutes_since_week_epoch(local_time: datetime.datetime) -> int:
+    """Return the whole minutes since the Monday-first week epoch."""
+    return (local_time.toordinal() - 1) * MINUTES_PER_DAY + local_time.hour * 60 + local_time.minute
+
+
+def _oracle_active_span(
+    prefix: list[int],
+    local_start: datetime.datetime,
+    local_end: datetime.datetime,
+) -> int:
+    """Return the active minutes of one naive local span, counted from the prefix sums."""
+    start = _oracle_minutes_since_week_epoch(local_start)
+    end = _oracle_minutes_since_week_epoch(local_end)
+    if end <= start:
+        return 0
+    start_week, start_position = divmod(start, MINUTES_PER_WEEK)
+    end_week, end_position = divmod(end, MINUTES_PER_WEEK)
+    if start_week == end_week:
+        return prefix[end_position] - prefix[start_position]
+    full_week = prefix[MINUTES_PER_WEEK]
+    return (
+        (full_week - prefix[start_position])
+        + (end_week - start_week - 1) * full_week
+        + prefix[end_position]
+    )
+
+
+def _oracle_minimum_active_elapsed(
+    previous: SourceImageRecord,
+    current: SourceImageRecord,
+    schedule_intervals: tuple[tuple[int, int], ...],
+) -> datetime.timedelta:
+    """Return the amended-definition minimum over a one-minute grid of split instants."""
+    previous_offset = previous.capture_offset
+    current_offset = current.capture_offset
+    assert previous_offset is not None
+    assert current_offset is not None
+    previous_instant = previous.capture_local_time - previous_offset
+    current_instant = current.capture_local_time - current_offset
+    prefix = _oracle_active_minutes_prefix(schedule_intervals)
+
+    def split_active_minutes(split_instant: datetime.datetime) -> int:
+        return _oracle_active_span(
+            prefix,
+            previous_instant + previous_offset,
+            split_instant + previous_offset,
+        ) + _oracle_active_span(
+            prefix,
+            split_instant + current_offset,
+            current_instant + current_offset,
+        )
+
+    step = datetime.timedelta(minutes=1)
+    minimum_minutes: int | None = None
+    split_instant = previous_instant
+    while split_instant <= current_instant:
+        value = split_active_minutes(split_instant)
+        minimum_minutes = value if minimum_minutes is None else min(minimum_minutes, value)
+        split_instant += step
+    if split_instant - step != current_instant:
+        value = split_active_minutes(current_instant)
+        minimum_minutes = value if minimum_minutes is None else min(minimum_minutes, value)
+    assert minimum_minutes is not None
+    return datetime.timedelta(minutes=minimum_minutes)
+
+
+@pytest.mark.parametrize(
+    ("previous", "current", "schedule_intervals"),
+    [
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/oracle-autumn-previous.jpg"),
+                relative_posix_path="oracle-autumn-previous.jpg",
+                capture_local_time=datetime.datetime(2024, 10, 26, 17, 50),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/oracle-autumn-current.jpg"),
+                relative_posix_path="oracle-autumn-current.jpg",
+                capture_local_time=datetime.datetime(2024, 10, 27, 8, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            DAILY_0800_1800_INTERVALS,
+            id="plus-two-to-plus-one",
+        ),
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/oracle-spring-previous.jpg"),
+                relative_posix_path="oracle-spring-previous.jpg",
+                capture_local_time=datetime.datetime(2024, 3, 31, 1, 30),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/oracle-spring-current.jpg"),
+                relative_posix_path="oracle-spring-current.jpg",
+                capture_local_time=datetime.datetime(2024, 3, 31, 4, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            ((8760, 8820),),
+            id="plus-one-to-plus-two",
+        ),
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/oracle-zero-previous.jpg"),
+                relative_posix_path="oracle-zero-previous.jpg",
+                capture_local_time=datetime.datetime(2024, 5, 6, 6, 30),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(0),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/oracle-zero-current.jpg"),
+                relative_posix_path="oracle-zero-current.jpg",
+                capture_local_time=datetime.datetime(2024, 5, 6, 9, 30),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            DAILY_0800_1800_INTERVALS,
+            id="zero-to-plus-one",
+        ),
+        pytest.param(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/oracle-multi-week-previous.jpg"),
+                relative_posix_path="oracle-multi-week-previous.jpg",
+                capture_local_time=datetime.datetime(2024, 10, 20, 3, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=2),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/oracle-multi-week-current.jpg"),
+                relative_posix_path="oracle-multi-week-current.jpg",
+                capture_local_time=datetime.datetime(2024, 11, 3, 3, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+                capture_offset=datetime.timedelta(hours=1),
+            ),
+            DAILY_0800_1800_INTERVALS,
+            id="two-week-span-across-the-autumn-fallback",
+        ),
+    ],
+)
+def test_integrate_active_schedule_matches_a_brute_force_minimum(
+    previous: SourceImageRecord,
+    current: SourceImageRecord,
+    schedule_intervals: tuple[tuple[int, int], ...],
+) -> None:
+    elapsed = integrate_active_schedule(
+        previous,
+        current,
+        WeeklySchedule(intervals=schedule_intervals),
+        windows_configured=True,
+    )
+
+    assert elapsed == _oracle_minimum_active_elapsed(previous, current, schedule_intervals)
+
+
+def test_audit_reproducer_produces_no_temporal_gap_at_a_ten_minute_cadence() -> None:
+    previous = SourceImageRecord(
+        path=pathlib.Path("/photos/audit-gap-1750.jpg"),
+        relative_posix_path="audit-gap-1750.jpg",
+        capture_local_time=datetime.datetime(2024, 10, 26, 17, 50),
+        oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        capture_offset=datetime.timedelta(hours=2),
+    )
+    current = SourceImageRecord(
+        path=pathlib.Path("/photos/audit-gap-0800.jpg"),
+        relative_posix_path="audit-gap-0800.jpg",
+        capture_local_time=datetime.datetime(2024, 10, 27, 8, 0),
+        oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        capture_offset=datetime.timedelta(hours=1),
+    )
+
+    analysis = analyze_cadence_and_gaps(
+        (previous, current),
+        configured_cadence=datetime.timedelta(minutes=10),
+        gap_multiplier=1.5,
+        gap_mode=GapMode.SLATE,
+        schedule=WeeklySchedule(intervals=DAILY_0800_1800_INTERVALS),
+    )
+
+    assert analysis.temporal_gaps == ()

@@ -53,6 +53,9 @@ FULL_WEEK_TIME_EXPRESSION = "00:00-24:00"
 
 # Active elapsed time never goes negative, so a non-advancing pair contributes zero.
 ZERO_DURATION = datetime.timedelta(0)
+# The split-instant integral is exactly 7-day periodic, so one weekly period holds
+# every value the span can reach and bounds the candidate search for any span length.
+ONE_WEEK_HORIZON = datetime.timedelta(weeks=1)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -455,22 +458,77 @@ def integrate_active_schedule(
         )
     previous_instant = previous.capture_local_time - previous_offset
     current_instant = current.capture_local_time - current_offset
-    earlier_offset_elapsed = _integrate_local_span(
-        previous_instant + previous_offset,
-        current_instant + previous_offset,
-        schedule,
-    )
     if previous_offset == current_offset:
-        return earlier_offset_elapsed
-    # EXIF cannot reveal when inside the interval the local clock changed, so the
-    # smaller of the two whole-interval readings is the one that cannot fabricate
-    # active time inside an excluded window.
-    later_offset_elapsed = _integrate_local_span(
-        previous_instant + current_offset,
-        current_instant + current_offset,
+        return _integrate_local_span(
+            previous_instant + previous_offset,
+            current_instant + previous_offset,
+            schedule,
+        )
+    return _minimum_split_active_elapsed(
+        previous_instant,
+        current_instant,
+        previous_offset,
+        current_offset,
         schedule,
     )
-    return min(earlier_offset_elapsed, later_offset_elapsed)
+
+
+def _minimum_split_active_elapsed(
+    previous_instant: datetime.datetime,
+    current_instant: datetime.datetime,
+    previous_offset: datetime.timedelta,
+    current_offset: datetime.timedelta,
+    schedule: WeeklySchedule,
+) -> datetime.timedelta:
+    """Return the least active time over every candidate local clock transition instant."""
+    # EXIF cannot reveal when inside the pair's span the local clock changed, so the
+    # active time is minimized over every split instant that could produce the least
+    # reading instead of over two whole-span readings that both include a repeated hour.
+    search_end = min(current_instant, previous_instant + ONE_WEEK_HORIZON)
+    candidate_instants = {previous_instant, current_instant}
+    for offset in (previous_offset, current_offset):
+        candidate_instants.update(
+            _boundary_split_instants(previous_instant, search_end, offset, schedule)
+        )
+    # Both assumed clocks advance at the same rate, so the split integral is
+    # piecewise linear and its minimum lies at an endpoint or a crossing of either
+    # assumed clock through an active boundary; those candidates are exhaustive.
+    return min(
+        _integrate_local_span(
+            previous_instant + previous_offset,
+            candidate_instant + previous_offset,
+            schedule,
+        )
+        + _integrate_local_span(
+            candidate_instant + current_offset,
+            current_instant + current_offset,
+            schedule,
+        )
+        for candidate_instant in candidate_instants
+    )
+
+
+def _boundary_split_instants(
+    span_start: datetime.datetime,
+    span_end: datetime.datetime,
+    offset: datetime.timedelta,
+    schedule: WeeklySchedule,
+) -> set[datetime.datetime]:
+    """Return the instants where one assumed local clock crosses an active boundary."""
+    span_microseconds = _microseconds_since_week_epoch(span_end) - _microseconds_since_week_epoch(
+        span_start
+    )
+    start_position = _microseconds_since_week_epoch(span_start + offset) % MICROSECONDS_PER_WEEK
+    instants: set[datetime.datetime] = set()
+    for interval_start_minute, interval_end_minute in schedule.intervals:
+        for boundary_minute in (interval_start_minute, interval_end_minute):
+            boundary_position = boundary_minute * MICROSECONDS_PER_MINUTE
+            # A boundary already behind the span start recurs next week, so the
+            # modulo distance is the first crossing at or after the span start.
+            split_microseconds = (boundary_position - start_position) % MICROSECONDS_PER_WEEK
+            if split_microseconds <= span_microseconds:
+                instants.add(span_start + datetime.timedelta(microseconds=split_microseconds))
+    return instants
 
 
 def _pair_elapsed(
