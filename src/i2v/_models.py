@@ -3,6 +3,9 @@
 import dataclasses
 import datetime
 import enum
+import fractions
+import math
+import os
 import pathlib
 import typing
 
@@ -10,6 +13,38 @@ import typing
 # number of pixels and the smallest encodable canvas is 2x2 pixels.
 MIN_EXPLICIT_DIMENSION_PIXELS = 2
 EVEN_PIXEL_ALIGNMENT = 2
+
+# Wall-clock durations split into standard whole-second units, shared so every
+# module divides a day into identical arithmetic units.
+SECONDS_PER_MINUTE = 60
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 86400
+
+# Aspect-ratio agreement tolerates a 0.5% relative difference to absorb camera
+# even-pixel rounding. The exact rational twin keeps Pass 1 grouping and Pass 2
+# conforming on the same boundary instead of trusting binary float division.
+ASPECT_RATIO_TOLERANCE = 0.005
+ASPECT_RATIO_TOLERANCE_FRACTION = fractions.Fraction(5, 1000)
+ASPECT_RATIO_TOLERANCE_NUMERATOR = ASPECT_RATIO_TOLERANCE_FRACTION.numerator
+ASPECT_RATIO_TOLERANCE_DENOMINATOR = ASPECT_RATIO_TOLERANCE_FRACTION.denominator
+# A float ratio expands into an arbitrarily long binary fraction, so recover the
+# camera ratio it denotes with the largest denominator a real ratio can need.
+MAX_EXACT_RATIO_DENOMINATOR = 10_000_000
+
+# Rendering saturates memory bandwidth long before eight threads, so the pool is
+# capped there and never falls below one (a single worker renders serially).
+MAX_DEFAULT_WORKERS = 8
+MINIMUM_WORKERS = 1
+
+# One sRGB colour channel is an unsigned 8-bit value.
+MINIMUM_COLOUR_CHANNEL_VALUE = 0
+MAXIMUM_COLOUR_CHANNEL_VALUE = 255
+COLOUR_CHANNEL_COUNT = 3
+
+# A recurring weekly Capture Window addresses minutes of the day and weekday
+# indices that follow `datetime.date.weekday()` (Monday is 0, Sunday is 6).
+MINUTES_PER_DAY = SECONDS_PER_DAY // SECONDS_PER_MINUTE
+WEEKDAY_INDEX_COUNT = 7
 
 
 class GapMode(enum.StrEnum):
@@ -60,6 +95,13 @@ class ResolutionPreset(enum.StrEnum):
     ORIGINAL = "original"
 
 
+class PadMode(enum.StrEnum):
+    """Select the backdrop fill style applied when padding a non-filling frame."""
+
+    BLUR = "blur"
+    COLOR = "color"
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class FrameDimensions:
     """Describe a frame's pixel dimensions and derived geometry measures."""
@@ -92,6 +134,54 @@ class FrameDimensions:
     def long_edge(self) -> int:
         """Return the longer pixel edge."""
         return max(self.width, self.height)
+
+
+def are_dimensions_within_aspect_tolerance(
+    first: FrameDimensions,
+    second: FrameDimensions,
+) -> bool:
+    """Return whether two frames' aspect ratios agree within the relative tolerance."""
+    first_cross_product = first.width * second.height
+    second_cross_product = second.width * first.height
+    deviation = abs(first_cross_product - second_cross_product)
+    # Integer cross-multiplication keeps the boundary exact in both argument
+    # orders, which dividing two floats cannot guarantee at the tolerance edge.
+    allowed_deviation = ASPECT_RATIO_TOLERANCE_NUMERATOR * min(
+        first_cross_product,
+        second_cross_product,
+    )
+    return deviation * ASPECT_RATIO_TOLERANCE_DENOMINATOR <= allowed_deviation
+
+
+def is_dimensions_within_ratio_tolerance(
+    dimensions: FrameDimensions,
+    reference_ratio: float,
+) -> bool:
+    """Return whether a frame's aspect ratio matches a reference ratio within the tolerance.
+
+    Args:
+        dimensions: The frame whose aspect ratio is compared.
+        reference_ratio: The width-to-height ratio to compare against.
+
+    Returns:
+        Whether both ratios agree within the relative tolerance.
+
+    Raises:
+        ValueError: If `reference_ratio` is not a finite positive number.
+    """
+    if not math.isfinite(reference_ratio) or reference_ratio <= 0.0:
+        raise ValueError(
+            f"reference aspect ratio must be a finite positive number, received {reference_ratio}"
+        )
+    # The observed ratio is built from the integer edges so it stays exact; only
+    # the float reference needs its denominator bounded.
+    observed_ratio = fractions.Fraction(dimensions.width, dimensions.height)
+    reference_fraction = fractions.Fraction(reference_ratio).limit_denominator(
+        MAX_EXACT_RATIO_DENOMINATOR
+    )
+    deviation = abs(observed_ratio - reference_fraction)
+    allowed_deviation = ASPECT_RATIO_TOLERANCE_FRACTION * min(observed_ratio, reference_fraction)
+    return deviation <= allowed_deviation
 
 
 def _is_encodable_dimension(pixel_count: int) -> bool:
@@ -143,14 +233,39 @@ class EncodingConfig:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class PadConfig:
+    """Configure the backdrop fill style and the sRGB fill colour it pads with."""
+
+    mode: PadMode = PadMode.BLUR
+    color_rgb: tuple[int, int, int] = (0, 0, 0)
+
+    def __post_init__(self) -> None:
+        if len(self.color_rgb) != COLOUR_CHANNEL_COUNT:
+            raise ValueError(
+                f"pad color needs {COLOUR_CHANNEL_COUNT} sRGB channels, "
+                f"received {len(self.color_rgb)}"
+            )
+        if not all(
+            MINIMUM_COLOUR_CHANNEL_VALUE <= channel_value <= MAXIMUM_COLOUR_CHANNEL_VALUE
+            for channel_value in self.color_rgb
+        ):
+            raise ValueError(
+                "pad color channels must be 8-bit sRGB values in "
+                f"{MINIMUM_COLOUR_CHANNEL_VALUE}..{MAXIMUM_COLOUR_CHANNEL_VALUE}, "
+                f"received {self.color_rgb}"
+            )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class OutputConfig:
-    """Configure the output destination, resolution, and aspect handling."""
+    """Configure the output destination, resolution, aspect handling, and backdrop."""
 
     output_path: pathlib.Path | None = None
     overwrite: bool = False
     resolution_spec: ResolutionSpec = ResolutionSpec(preset=ResolutionPreset.P720)
     aspect_mismatch: AspectMismatchPolicy = AspectMismatchPolicy.PAD
     encoding: EncodingConfig = EncodingConfig()
+    padding: PadConfig = PadConfig()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -198,6 +313,69 @@ class OverlayConfig:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class CaptureWindowRule:
+    """Describe one parsed recurring local Capture Window inclusion or exclusion rule."""
+
+    raw_expression: str
+    canonical_expression: str
+    weekdays: frozenset[int]
+    start_minute: int
+    end_minute: int
+
+    def __post_init__(self) -> None:
+        if any(not 0 <= weekday < WEEKDAY_INDEX_COUNT for weekday in self.weekdays):
+            raise ValueError(
+                f"weekdays must lie in 0..{WEEKDAY_INDEX_COUNT - 1} (Mon..Sun), "
+                f"received {sorted(self.weekdays)}"
+            )
+        if not 0 <= self.start_minute < MINUTES_PER_DAY:
+            raise ValueError(
+                f"start_minute must lie in 0..{MINUTES_PER_DAY - 1}, received {self.start_minute}"
+            )
+        if not 0 <= self.end_minute <= MINUTES_PER_DAY:
+            raise ValueError(
+                f"end_minute must lie in 0..{MINUTES_PER_DAY}, received {self.end_minute}"
+            )
+        if self.start_minute == self.end_minute:
+            raise ValueError(
+                f"start_minute and end_minute must differ, both are {self.start_minute}"
+            )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class WindowConfig:
+    """Configure the recurring Capture Window inclusion and exclusion rules."""
+
+    take_rules: tuple[CaptureWindowRule, ...] = ()
+    skip_rules: tuple[CaptureWindowRule, ...] = ()
+
+    @property
+    def is_configured(self) -> bool:
+        """Return whether at least one Capture Window rule is configured."""
+        return bool(self.take_rules or self.skip_rules)
+
+
+def resolve_default_workers(cpu_count: int | None = None) -> int:
+    """Return the default Pass-2 worker count capped by the detected CPU count."""
+    detected_cpu_count = os.cpu_count() if cpu_count is None else cpu_count
+    if detected_cpu_count is None or detected_cpu_count < MINIMUM_WORKERS:
+        return MINIMUM_WORKERS
+    return min(MAX_DEFAULT_WORKERS, detected_cpu_count)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ExecutionConfig:
+    """Configure the Pass-2 worker pool and progress reporting."""
+
+    workers: int = dataclasses.field(default_factory=resolve_default_workers)
+    no_progress: bool = False
+
+    def __post_init__(self) -> None:
+        if self.workers < MINIMUM_WORKERS:
+            raise ValueError(f"workers must be at least {MINIMUM_WORKERS}, received {self.workers}")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class RenderConfig:
     """Bundle every configuration sub-holder for one render run."""
 
@@ -206,6 +384,8 @@ class RenderConfig:
     gaps: GapConfig = GapConfig()
     exposure: ExposureConfig = ExposureConfig()
     overlays: OverlayConfig = OverlayConfig()
+    windows: WindowConfig = WindowConfig()
+    execution: ExecutionConfig = dataclasses.field(default_factory=ExecutionConfig)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -315,6 +495,7 @@ class SequencePlan:
     slate_frames_per_gap: int
     total_video_frames: int
     playback_duration_seconds: float
+    filtered_window_count: int = 0
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

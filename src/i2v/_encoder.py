@@ -35,6 +35,20 @@ HEVC_COMPATIBILITY_TAG = "hvc1"
 # The moov atom must lead the file so players can start while the download runs.
 MOVFLAGS_VALUE = "+faststart"
 
+# The encoder pre-flight only reads a local encoder table, so a wedged ffmpeg
+# install must never delay the run past this bound instead of failing cleanly.
+ENCODER_PROBE_TIMEOUT_SECONDS = 10.0
+# ffmpeg closes its banner with this dashed line and lists the encoder table
+# below it, so only rows under the marker can name an available encoder.
+ENCODER_TABLE_SEPARATOR = "------"
+# A hostile or broken ffmpeg can print any byte in its encoder table; replacing the
+# undecodable ones keeps that failure inside the fixed probe diagnostic instead of
+# escaping as a raw UnicodeDecodeError.
+ENCODER_TABLE_TEXT_ERROR_POLICY = "replace"
+# A terminated encoder normally exits at once; this bound keeps a wedged process
+# from hanging the cleanup path before the escalation to a hard kill.
+ENCODER_TERMINATE_TIMEOUT_SECONDS = 5.0
+
 # A diagnostic is allowlisted data only: the category, the exit status, and one
 # short stderr line. Reading at most this many bytes and truncating the collapsed
 # text keeps a failing encoder from turning an error message into a buffer dump.
@@ -44,6 +58,8 @@ STDERR_SUMMARY_MAX_CHARACTERS = 200
 # Fixed diagnostic categories let users and logs match on a stable phrase without
 # leaking the environment, the frame payload, or the encoder's whole output.
 MISSING_EXECUTABLE_DIAGNOSTIC = "ffmpeg executable not found"
+MISSING_ENCODER_DIAGNOSTIC = "ffmpeg encoder not found"
+ENCODER_PROBE_FAILED_DIAGNOSTIC = "ffmpeg encoder probe failed"
 BROKEN_PIPE_DIAGNOSTIC = "ffmpeg input pipe broke"
 ENCODING_FAILED_DIAGNOSTIC = "ffmpeg encode failed"
 # A permissions, space, or vanished-directory failure on the destination must read
@@ -85,21 +101,94 @@ class _PipedFrameSink:
             ) from error
 
 
-def verify_ffmpeg_available() -> pathlib.Path:
-    """Locate the ffmpeg executable on PATH.
+def verify_ffmpeg_available(codec: VideoCodec | None = None) -> pathlib.Path:
+    """Locate the ffmpeg executable on PATH and optionally require a codec encoder.
+
+    Args:
+        codec: The Video Codec whose encoder ffmpeg must provide; `None` only
+            locates the executable.
 
     Returns:
         The path of the ffmpeg executable found on PATH.
 
     Raises:
-        EncodingError: If no ffmpeg executable is available on PATH.
+        EncodingError: If no ffmpeg executable is available on PATH, or its
+            encoder table does not list the encoder of the given codec.
     """
     executable_path = shutil.which(FFMPEG_EXECUTABLE_NAME)
     if executable_path is None:
         raise EncodingError(
             f"{MISSING_EXECUTABLE_DIAGNOSTIC}: install ffmpeg and make it available on PATH"
         )
-    return pathlib.Path(executable_path)
+    resolved_path = pathlib.Path(executable_path)
+    if codec is not None:
+        _require_encoder_available(resolved_path, codec)
+    return resolved_path
+
+
+def _require_encoder_available(ffmpeg_executable: pathlib.Path, codec: VideoCodec) -> None:
+    """Raise unless the encoder table of the given ffmpeg lists the codec's encoder."""
+    encoder_name = _encoder_name(codec)
+    encoder_names = _read_encoder_names(ffmpeg_executable, encoder_name)
+    if encoder_name in encoder_names:
+        return
+    raise EncodingError(
+        f"{MISSING_ENCODER_DIAGNOSTIC}: {encoder_name} is not built into this ffmpeg"
+    )
+
+
+def _encoder_name(codec: VideoCodec) -> str:
+    """Return the ffmpeg encoder identifier that writes the given codec."""
+    if codec is VideoCodec.H265:
+        return H265_ENCODER_NAME
+    return H264_ENCODER_NAME
+
+
+def _read_encoder_names(ffmpeg_executable: pathlib.Path, encoder_name: str) -> set[str]:
+    """Run the encoder listing probe and return every encoder name it lists."""
+    try:
+        probe = subprocess.run(
+            [str(ffmpeg_executable), "-nostdin", "-hide_banner", "-encoders"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors=ENCODER_TABLE_TEXT_ERROR_POLICY,
+            timeout=ENCODER_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise EncodingError(
+            f"{ENCODER_PROBE_FAILED_DIAGNOSTIC}: {encoder_name} probe timed out"
+        ) from error
+    except OSError as error:
+        raise EncodingError(
+            f"{ENCODER_PROBE_FAILED_DIAGNOSTIC}: {encoder_name} cannot be probed"
+        ) from error
+    if probe.returncode != 0:
+        raise EncodingError(
+            f"{ENCODER_PROBE_FAILED_DIAGNOSTIC}: {encoder_name} probe exited "
+            f"with status {probe.returncode}"
+        )
+    return _parse_encoder_names(probe.stdout)
+
+
+def _parse_encoder_names(encoder_table_text: str) -> set[str]:
+    """Collect the encoder-name column of every row below the table separator."""
+    encoder_names: set[str] = set()
+    is_inside_table = False
+    for line in encoder_table_text.splitlines():
+        if line.strip() == ENCODER_TABLE_SEPARATOR:
+            is_inside_table = True
+            continue
+        if not is_inside_table:
+            continue
+        tokens = line.split()
+        # The flag column precedes the name and the free-text description follows
+        # it, so only the second column identifies the encoder itself.
+        if len(tokens) < 2:
+            continue
+        encoder_names.add(tokens[1])
+    return encoder_names
 
 
 def build_ffmpeg_command(
@@ -163,10 +252,11 @@ def _format_frame_rate(frame_rate: float) -> str:
 def _codec_arguments(encoding_config: EncodingConfig) -> tuple[str, ...]:
     """Return the encoder, quality, and compatibility arguments of the codec."""
     crf_text = str(encoding_config.crf)
+    encoder_name = _encoder_name(encoding_config.codec)
     if encoding_config.codec is VideoCodec.H265:
         return (
             "-c:v",
-            H265_ENCODER_NAME,
+            encoder_name,
             "-crf",
             crf_text,
             "-tag:v",
@@ -174,7 +264,7 @@ def _codec_arguments(encoding_config: EncodingConfig) -> tuple[str, ...]:
             "-pix_fmt",
             OUTPUT_PIXEL_FORMAT,
         )
-    return ("-c:v", H264_ENCODER_NAME, "-crf", crf_text, "-pix_fmt", OUTPUT_PIXEL_FORMAT)
+    return ("-c:v", encoder_name, "-crf", crf_text, "-pix_fmt", OUTPUT_PIXEL_FORMAT)
 
 
 def open_ffmpeg_frame_sink(
@@ -322,11 +412,26 @@ def _stop_encoder(run: _EncoderRun) -> None:
 
 
 def _stop_process(process: subprocess.Popen[bytes]) -> None:
-    """Terminate the encoder if it still runs and reap it."""
+    """Terminate the encoder if it still runs, then reap it within the terminate bound."""
     if process.poll() is None:
+        _terminate_then_kill(process)
+    # A hard kill that itself fails must not turn cleanup into an unbounded wait, so
+    # the final reap honours the same bound as the terminate wait.
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=ENCODER_TERMINATE_TIMEOUT_SECONDS)
+
+
+def _terminate_then_kill(process: subprocess.Popen[bytes]) -> None:
+    """Ask the encoder to exit and kill it once the terminate wait expires."""
+    with contextlib.suppress(OSError):
+        process.terminate()
+    try:
+        process.wait(timeout=ENCODER_TERMINATE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        # An encoder wedged in a blocking syscall ignores SIGTERM, so the hard kill
+        # is the only way to keep the cleanup path from blocking.
         with contextlib.suppress(OSError):
-            process.terminate()
-    process.wait()
+            process.kill()
 
 
 def _remove_temporary_file(temporary_path: pathlib.Path) -> None:

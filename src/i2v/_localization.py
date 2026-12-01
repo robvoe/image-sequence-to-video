@@ -2,7 +2,7 @@
 
 import datetime
 
-from ._models import Language
+from ._models import SECONDS_PER_DAY, SECONDS_PER_HOUR, SECONDS_PER_MINUTE, Language
 
 # Weekday names come from explicit tables because strftime("%a") follows the
 # process OS locale; the rendered overlay text must not change with LANG/LC_ALL.
@@ -32,9 +32,6 @@ WEEKDAY_NAMES_BY_LANGUAGE: dict[Language, tuple[str, ...]] = {
 # A zero-length Temporal Gap must still read as elapsed time, so the smallest
 # reported duration is one second.
 MINIMUM_DURATION_SECONDS = 1
-SECONDS_PER_MINUTE = 60
-SECONDS_PER_HOUR = 3600
-SECONDS_PER_DAY = 86400
 
 # Only the day token is localized; h, m, and s are shared with --cadence notation.
 DAY_UNIT_BY_LANGUAGE: dict[Language, str] = {

@@ -400,8 +400,8 @@ def test_fill_day_dial_clockwise_from_twelve(
         pytest.param(datetime.datetime(2026, 11, 28, 15, 0, 0), 268, id="0.625-three-pm"),
         pytest.param(datetime.datetime(2026, 11, 28, 18, 0, 0), 321, id="0.750-six-pm"),
         pytest.param(datetime.datetime(2026, 11, 28, 21, 0, 0), 371, id="0.875-nine-pm"),
-        # C-15 caps the reachable fraction at 86399/86400, which renders the same
-        # 413 pie pixels as an exact full turn.
+        # The last representable second of the day caps the reachable fraction at
+        # 86399/86400, which renders the same 413 pie pixels as an exact full turn.
         pytest.param(
             datetime.datetime(2026, 11, 28, 23, 59, 59, 999999),
             413,

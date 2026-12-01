@@ -10,8 +10,11 @@ import typing
 
 from ._errors import CliValidationError
 from ._models import (
+    MINIMUM_WORKERS,
     AspectMismatchPolicy,
+    CaptureWindowRule,
     EncodingConfig,
+    ExecutionConfig,
     ExposureConfig,
     FrameDimensions,
     GapConfig,
@@ -21,12 +24,16 @@ from ._models import (
     OverlayConfig,
     OverlayCorner,
     OverlayPlacement,
+    PadConfig,
+    PadMode,
     RenderConfig,
     ResolutionPreset,
     ResolutionSpec,
     ScanConfig,
     VideoCodec,
+    WindowConfig,
 )
+from ._windows import parse_capture_window_rule
 
 PROGRAM_NAME = "i2v"
 
@@ -66,6 +73,14 @@ DEFAULT_CRF_H264 = 23
 DEFAULT_CRF_H265 = 28
 # Overlay scale multipliers must be positive to render a visible overlay.
 MINIMUM_OVERLAY_SCALE = 0.0
+# A pad colour is a complete 6-digit sRGB hex triplet, so both anchors are required
+# and the hex digits are accepted in either case.
+PAD_COLOR_PATTERN = re.compile(r"^#[0-9a-fA-F]{6}$")
+# The pattern consumes the leading marker, so only the six digits reach `bytes.fromhex`.
+PAD_COLOR_PREFIX = "#"
+# A blurred pad samples the frame itself, so the fill colour stays the model's neutral
+# default; deriving it keeps the parser from drifting away from `PadConfig`.
+DEFAULT_PAD_COLOR_RGB: tuple[int, int, int] = PadConfig().color_rgb
 
 
 class _CliArgumentParser(argparse.ArgumentParser):
@@ -153,6 +168,7 @@ def parse_cli_args(argv: collections.abc.Sequence[str] | None = None) -> RenderC
         resolution_spec=resolution_spec,
         aspect_mismatch=AspectMismatchPolicy(parsed.aspect_mismatch),
         encoding=encoding_config,
+        padding=_resolve_pad_config(parsed.pad_mode, parsed.pad_color),
     )
     gap_config = GapConfig(
         configured_cadence=configured_cadence,
@@ -183,6 +199,11 @@ def parse_cli_args(argv: collections.abc.Sequence[str] | None = None) -> RenderC
         gaps=gap_config,
         exposure=exposure_config,
         overlays=overlay_config,
+        windows=_resolve_window_config(parsed.take_window, parsed.skip_window),
+        execution=_resolve_execution_config(
+            parsed.workers,
+            no_progress=bool(parsed.no_progress),
+        ),
     )
 
 
@@ -218,6 +239,20 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "--skip-invalid",
         action="store_true",
         help="Warn and skip unreadable or untimestamped image files.",
+    )
+    parser.add_argument(
+        "--take-window",
+        metavar="<expr>",
+        action="append",
+        default=None,
+        help="Recurring local Capture Window inclusion rule; may be repeated.",
+    )
+    parser.add_argument(
+        "--skip-window",
+        metavar="<expr>",
+        action="append",
+        default=None,
+        help="Recurring local Capture Window exclusion rule; may be repeated.",
     )
     parser.add_argument(
         "--dry-run",
@@ -267,6 +302,18 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         choices=tuple(member.value for member in AspectMismatchPolicy),
         default=AspectMismatchPolicy.PAD.value,
         help="Policy for Source Images whose aspect ratio differs from the canvas.",
+    )
+    parser.add_argument(
+        "--pad-mode",
+        choices=tuple(member.value for member in PadMode),
+        default=None,
+        help="Backdrop fill style used by the pad policy.",
+    )
+    parser.add_argument(
+        "--pad-color",
+        metavar="<#RRGGBB>",
+        default=None,
+        help="Solid sRGB fill color for the pad policy; implies --pad-mode color.",
     )
     parser.add_argument(
         "--resolution",
@@ -336,6 +383,18 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="Relative size multiplier for the Day-Progress Dial.",
     )
+    parser.add_argument(
+        "--workers",
+        metavar="<int>",
+        type=int,
+        default=None,
+        help="Pass-2 worker thread count; defaults to min(8, cpu_count).",
+    )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Suppress the per-pass progress bars on stderr.",
+    )
     return parser
 
 
@@ -402,6 +461,63 @@ def _resolve_crf(codec: VideoCodec, raw_crf: int | None) -> int:
     return raw_crf
 
 
+def _resolve_pad_config(raw_pad_mode: str | None, raw_pad_color: str | None) -> PadConfig:
+    """Resolve the backdrop fill style and its sRGB fill colour."""
+    color_rgb = DEFAULT_PAD_COLOR_RGB if raw_pad_color is None else _parse_pad_color(raw_pad_color)
+    if raw_pad_mode is None:
+        # A colour without an explicit mode selects solid bars; no colour keeps blur.
+        implied_mode = PadMode.BLUR if raw_pad_color is None else PadMode.COLOR
+        return PadConfig(mode=implied_mode, color_rgb=color_rgb)
+    mode = PadMode(raw_pad_mode)
+    if mode is PadMode.BLUR and raw_pad_color is not None:
+        raise CliValidationError(
+            f"--pad-color must not be combined with an explicit --pad-mode {PadMode.BLUR.value}"
+        )
+    return PadConfig(mode=mode, color_rgb=color_rgb)
+
+
+def _parse_pad_color(raw_pad_color: str) -> tuple[int, int, int]:
+    """Parse a `#RRGGBB` fill colour into its three 8-bit sRGB channels."""
+    if PAD_COLOR_PATTERN.fullmatch(raw_pad_color) is None:
+        raise CliValidationError(
+            f"--pad-color expects a 6-digit #RRGGBB hex colour, received {raw_pad_color!r}"
+        )
+    # The pattern already rejected every non-hex or short value, and it does so
+    # first because `bytes.fromhex` silently ignores whitespace inside its input.
+    channel_bytes = bytes.fromhex(raw_pad_color.removeprefix(PAD_COLOR_PREFIX))
+    return (channel_bytes[0], channel_bytes[1], channel_bytes[2])
+
+
+def _resolve_window_config(
+    raw_take_expressions: collections.abc.Sequence[str] | None,
+    raw_skip_expressions: collections.abc.Sequence[str] | None,
+) -> WindowConfig:
+    """Build the Capture Window rules from the repeated take and skip flags."""
+    return WindowConfig(
+        take_rules=_parse_window_rules(raw_take_expressions),
+        skip_rules=_parse_window_rules(raw_skip_expressions),
+    )
+
+
+def _parse_window_rules(
+    raw_expressions: collections.abc.Sequence[str] | None,
+) -> tuple[CaptureWindowRule, ...]:
+    """Parse repeated Capture Window expressions, preserving the given order."""
+    if raw_expressions is None:
+        return ()
+    return tuple(parse_capture_window_rule(expression) for expression in raw_expressions)
+
+
+def _resolve_execution_config(raw_workers: int | None, *, no_progress: bool) -> ExecutionConfig:
+    """Resolve the Pass-2 worker count and progress reporting flag."""
+    if raw_workers is None:
+        # The model's default worker count is capped by the CPU count and can never
+        # fall below the CLI floor, so only a user-supplied value needs checking.
+        return ExecutionConfig(no_progress=no_progress)
+    _require_at_least("--workers", raw_workers, MINIMUM_WORKERS)
+    return ExecutionConfig(workers=raw_workers, no_progress=no_progress)
+
+
 def _validate_input_dir_argument(raw_input_dir: str) -> None:
     """Reject an empty or whitespace-only `<input_dir>` before path normalization."""
     if not raw_input_dir.strip():
@@ -427,6 +543,9 @@ def _resolve_output_path(
         if not dry_run:
             raise CliValidationError("--output is required unless --dry-run is given")
         return None
+    # An empty destination names no usable file in any mode, so a dry run rejects it too.
+    if not raw_output.strip():
+        raise CliValidationError("--output must not be empty")
     output_path = pathlib.Path(raw_output)
     if dry_run:
         return output_path
@@ -437,7 +556,9 @@ def _resolve_output_path(
         raise CliValidationError(f"--output parent directory does not exist: {parent_dir}")
     if not parent_dir.is_dir():
         raise CliValidationError(f"--output parent path is not a directory: {parent_dir}")
-    if output_path.exists() and not overwrite:
+    # A dangling symlink occupies the destination even though no file resolves, so
+    # replacing it still requires --overwrite.
+    if (output_path.exists() or output_path.is_symlink()) and not overwrite:
         raise CliValidationError(
             f"--output already exists; pass --overwrite to replace it: {output_path}"
         )

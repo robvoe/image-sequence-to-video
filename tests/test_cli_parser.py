@@ -1,15 +1,22 @@
 """Verify CLI argument parsing and startup validation."""
 
 import datetime
+import os
 import pathlib
 
 import pytest
 
-from i2v._cli_parser import parse_cadence_duration, parse_cli_args, parse_resolution_spec
+from i2v._cli_parser import (
+    _build_argument_parser,
+    parse_cadence_duration,
+    parse_cli_args,
+    parse_resolution_spec,
+)
 from i2v._errors import CliValidationError
 from i2v._models import (
     AspectMismatchPolicy,
     EncodingConfig,
+    ExecutionConfig,
     ExposureConfig,
     FrameDimensions,
     GapConfig,
@@ -19,11 +26,14 @@ from i2v._models import (
     OverlayConfig,
     OverlayCorner,
     OverlayPlacement,
+    PadConfig,
+    PadMode,
     RenderConfig,
     ResolutionPreset,
     ResolutionSpec,
     ScanConfig,
     VideoCodec,
+    WindowConfig,
 )
 
 
@@ -41,6 +51,7 @@ def test_only_input_dir_with_dry_run_yields_documented_defaults(tmp_path: pathli
             resolution_spec=ResolutionSpec(preset=ResolutionPreset.P720),
             aspect_mismatch=AspectMismatchPolicy.PAD,
             encoding=EncodingConfig(fps=10.0, codec=VideoCodec.H264, crf=23),
+            padding=PadConfig(mode=PadMode.BLUR, color_rgb=(0, 0, 0)),
         ),
         gaps=GapConfig(
             configured_cadence=None,
@@ -62,9 +73,12 @@ def test_only_input_dir_with_dry_run_yields_documented_defaults(tmp_path: pathli
                 scale=1.0,
             ),
         ),
+        windows=WindowConfig(),
+        execution=ExecutionConfig(),
     )
     assert config == expected_config
     assert config.output.output_path is None
+    assert config.execution.workers == min(8, os.cpu_count() or 1)
 
 
 @pytest.mark.parametrize(
@@ -95,6 +109,122 @@ def test_scan_flags_map_to_scan_config(
         skip_invalid=expected_skip_invalid,
         dry_run=expected_dry_run,
     )
+
+
+def test_take_window_flag_is_repeatable_and_keeps_argument_order(
+    tmp_path: pathlib.Path,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args(
+        [
+            str(input_dir),
+            "-o",
+            str(output_path),
+            "--take-window",
+            "mon-fri 08:00-18:00",
+            "--take-window",
+            "sat,sun",
+        ]
+    )
+
+    assert [rule.raw_expression for rule in config.windows.take_rules] == [
+        "mon-fri 08:00-18:00",
+        "sat,sun",
+    ]
+    assert [rule.canonical_expression for rule in config.windows.take_rules] == [
+        "mon-fri 08:00-18:00",
+        "sat-sun",
+    ]
+    assert config.windows.skip_rules == ()
+    assert config.windows.is_configured is True
+
+
+def test_skip_window_flag_is_repeatable_and_keeps_argument_order(
+    tmp_path: pathlib.Path,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args(
+        [
+            str(input_dir),
+            "-o",
+            str(output_path),
+            "--skip-window",
+            "sun 22:00-06:00",
+            "--skip-window",
+            "mon 12:00-13:00",
+        ]
+    )
+
+    assert [rule.canonical_expression for rule in config.windows.skip_rules] == [
+        "sun 22:00-06:00",
+        "mon 12:00-13:00",
+    ]
+    assert config.windows.take_rules == ()
+    assert config.windows.is_configured is True
+
+
+@pytest.mark.parametrize(
+    ("window_flag", "raw_expression"),
+    [
+        pytest.param("--take-window", "", id="take-empty"),
+        pytest.param("--take-window", "   ", id="take-whitespace-only"),
+        pytest.param("--take-window", "mo-fr", id="take-abbreviated-weekday"),
+        pytest.param("--take-window", "24:00-06:00", id="take-start-at-end-of-day"),
+        pytest.param("--take-window", "08:00-08:00", id="take-empty-time-range"),
+        pytest.param("--take-window", "08:00-18:00 mon", id="take-time-before-weekday"),
+        pytest.param("--take-window", "mon 8:00-18:00", id="take-single-digit-hour"),
+        pytest.param("--skip-window", "", id="skip-empty"),
+        pytest.param("--skip-window", "mon 25:00-26:00", id="skip-hour-out-of-range"),
+        pytest.param("--skip-window", "mon 08:00", id="skip-missing-range-end"),
+        pytest.param("--skip-window", "mon-fri 08:00-18:00 extra", id="skip-extra-component"),
+    ],
+)
+def test_invalid_capture_window_expression_raises_cli_validation_error(
+    tmp_path: pathlib.Path,
+    window_flag: str,
+    raw_expression: str,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    with pytest.raises(CliValidationError, match="invalid Capture Window expression") as error_info:
+        parse_cli_args([str(input_dir), "-o", str(output_path), window_flag, raw_expression])
+
+    assert error_info.value.exit_code == 2
+
+
+def test_take_and_skip_window_flags_together_populate_both_rule_tuples(
+    tmp_path: pathlib.Path,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args(
+        [
+            str(input_dir),
+            "-o",
+            str(output_path),
+            "--take-window",
+            "mon-fri 08:00-18:00",
+            "--skip-window",
+            "mon-fri 12:00-13:00",
+        ]
+    )
+
+    assert [rule.canonical_expression for rule in config.windows.take_rules] == [
+        "mon-fri 08:00-18:00"
+    ]
+    assert [rule.canonical_expression for rule in config.windows.skip_rules] == [
+        "mon-fri 12:00-13:00"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -329,6 +459,230 @@ def test_aspect_mismatch_flag_maps_to_policy(
     config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
 
     assert config.output.aspect_mismatch is expected_policy
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_padding"),
+    [
+        pytest.param((), PadConfig(mode=PadMode.BLUR, color_rgb=(0, 0, 0)), id="defaults"),
+        pytest.param(
+            ("--pad-mode", "blur"),
+            PadConfig(mode=PadMode.BLUR, color_rgb=(0, 0, 0)),
+            id="pad-mode-blur",
+        ),
+        pytest.param(
+            ("--pad-mode", "color"),
+            PadConfig(mode=PadMode.COLOR, color_rgb=(0, 0, 0)),
+            id="pad-mode-color-defaults-to-black",
+        ),
+        pytest.param(
+            ("--pad-color", "#112233"),
+            PadConfig(mode=PadMode.COLOR, color_rgb=(17, 34, 51)),
+            id="pad-color-implies-color-mode",
+        ),
+        pytest.param(
+            ("--pad-color", "#000000"),
+            PadConfig(mode=PadMode.COLOR, color_rgb=(0, 0, 0)),
+            id="pad-color-black-implies-color-mode",
+        ),
+        pytest.param(
+            ("--pad-color", "#000000", "--pad-mode", "color"),
+            PadConfig(mode=PadMode.COLOR, color_rgb=(0, 0, 0)),
+            id="pad-color-black-with-explicit-color-mode",
+        ),
+        pytest.param(
+            ("--pad-mode", "color", "--pad-color", "#ffffff"),
+            PadConfig(mode=PadMode.COLOR, color_rgb=(255, 255, 255)),
+            id="pad-mode-before-pad-color",
+        ),
+        pytest.param(
+            ("--pad-color", "#AbCdEf"),
+            PadConfig(mode=PadMode.COLOR, color_rgb=(171, 205, 239)),
+            id="pad-color-mixed-case-hex",
+        ),
+        pytest.param(
+            ("--aspect-mismatch", "crop", "--pad-color", "#112233"),
+            PadConfig(mode=PadMode.COLOR, color_rgb=(17, 34, 51)),
+            id="pad-flags-still-map-under-crop",
+        ),
+        pytest.param(
+            ("--aspect-mismatch", "fail", "--pad-mode", "color"),
+            PadConfig(mode=PadMode.COLOR, color_rgb=(0, 0, 0)),
+            id="pad-flags-still-map-under-fail",
+        ),
+    ],
+)
+def test_pad_flags_map_to_pad_config(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    expected_padding: PadConfig,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert config.output.padding == expected_padding
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "error_fragment"),
+    [
+        pytest.param(
+            ("--pad-color", "#112233", "--pad-mode", "blur"),
+            "must not be combined",
+            id="pad-color-then-blur",
+        ),
+        pytest.param(
+            ("--pad-mode", "blur", "--pad-color", "#000000"),
+            "must not be combined",
+            id="blur-then-pad-color-black",
+        ),
+        pytest.param(("--pad-color", "#12345"), "6-digit", id="five-hex-digits"),
+        pytest.param(("--pad-color", "#1234567"), "6-digit", id="seven-hex-digits"),
+        pytest.param(("--pad-color", "112233"), "6-digit", id="missing-hash"),
+        pytest.param(("--pad-color", "#GGGGGG"), "6-digit", id="non-hex-digits"),
+        pytest.param(("--pad-color", "# 11223"), "6-digit", id="embedded-space"),
+        pytest.param(("--pad-color", "#112233 "), "6-digit", id="trailing-space"),
+        pytest.param(("--pad-color", "0x112233"), "6-digit", id="zero-x-prefix"),
+        pytest.param(("--pad-color", ""), "6-digit", id="empty-color"),
+    ],
+)
+def test_invalid_pad_flags_raise_cli_validation_error(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    error_fragment: str,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    with pytest.raises(CliValidationError, match=error_fragment) as error_info:
+        parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert error_info.value.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("aspect_mismatch_policy",),
+    [
+        pytest.param("pad", id="pad"),
+        pytest.param("crop", id="crop"),
+        pytest.param("fail", id="fail"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("extra_args",),
+    [
+        pytest.param(("--pad-color", "#12345"), id="invalid-hex"),
+        pytest.param(
+            ("--pad-color", "#112233", "--pad-mode", "blur"),
+            id="color-with-blur",
+        ),
+    ],
+)
+def test_pad_flags_are_validated_under_every_aspect_mismatch_policy(
+    tmp_path: pathlib.Path,
+    aspect_mismatch_policy: str,
+    extra_args: tuple[str, ...],
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    with pytest.raises(CliValidationError) as error_info:
+        parse_cli_args(
+            [
+                str(input_dir),
+                "-o",
+                str(output_path),
+                "--aspect-mismatch",
+                aspect_mismatch_policy,
+                *extra_args,
+            ]
+        )
+
+    assert error_info.value.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_workers", "expected_no_progress"),
+    [
+        pytest.param(("--workers", "1"), 1, False, id="workers-one-runs-serially"),
+        pytest.param(("--workers", "3"), 3, False, id="workers-three"),
+        pytest.param(("--workers", "128"), 128, False, id="workers-above-cpu-count"),
+        pytest.param(("--no-progress",), None, True, id="no-progress"),
+        pytest.param(("--workers", "2", "--no-progress"), 2, True, id="workers-and-no-progress"),
+    ],
+)
+def test_execution_flags_map_to_execution_config(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+    expected_workers: int | None,
+    expected_no_progress: bool,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    if expected_workers is None:
+        assert config.execution.workers == min(8, os.cpu_count() or 1)
+    else:
+        assert config.execution.workers == expected_workers
+    assert config.execution.no_progress is expected_no_progress
+
+
+@pytest.mark.parametrize(
+    ("detected_cpu_count", "expected_workers"),
+    [
+        pytest.param(1, 1, id="single-cpu"),
+        pytest.param(2, 2, id="two-cpus"),
+        pytest.param(8, 8, id="eight-cpus"),
+        pytest.param(16, 8, id="sixteen-cpus-capped-at-eight"),
+        pytest.param(None, 1, id="unknown-cpu-count-falls-back-to-one"),
+        pytest.param(0, 1, id="zero-cpu-count-falls-back-to-one"),
+    ],
+)
+def test_default_worker_count_is_capped_at_eight(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    detected_cpu_count: int | None,
+    expected_workers: int,
+) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: detected_cpu_count)
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path)])
+
+    assert config.execution.workers == expected_workers
+
+
+@pytest.mark.parametrize(
+    ("extra_args",),
+    [
+        pytest.param(("--workers", "0"), id="zero"),
+        pytest.param(("--workers=-1"), id="negative"),
+        pytest.param(("--workers", "1.5"), id="fractional"),
+        pytest.param(("--workers", "many"), id="non-numeric"),
+    ],
+)
+def test_invalid_worker_count_raises_cli_validation_error(
+    tmp_path: pathlib.Path,
+    extra_args: tuple[str, ...],
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+
+    with pytest.raises(CliValidationError) as error_info:
+        parse_cli_args([str(input_dir), "-o", str(output_path), *extra_args])
+
+    assert error_info.value.exit_code == 2
 
 
 @pytest.mark.parametrize(
@@ -887,3 +1241,140 @@ def test_output_parent_that_is_a_file_names_the_actual_problem(
 
     with pytest.raises(CliValidationError, match="not a directory"):
         parse_cli_args([str(input_dir), "-o", str(output_path)])
+
+
+@pytest.mark.parametrize(
+    ("raw_output",),
+    [
+        pytest.param("", id="empty-string"),
+        pytest.param("   ", id="whitespace-only"),
+        pytest.param("\t\n", id="tab-and-newline-only"),
+    ],
+)
+def test_empty_output_path_is_rejected(
+    tmp_path: pathlib.Path,
+    raw_output: str,
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+
+    with pytest.raises(CliValidationError, match="--output must not be empty") as error_info:
+        parse_cli_args([str(input_dir), "-o", raw_output])
+
+    assert error_info.value.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("dry_run_args",),
+    [
+        pytest.param((), id="full-run"),
+        pytest.param(("--dry-run",), id="dry-run"),
+    ],
+)
+def test_empty_output_path_is_rejected_in_every_mode(
+    tmp_path: pathlib.Path,
+    dry_run_args: tuple[str, ...],
+) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+
+    with pytest.raises(CliValidationError, match="--output must not be empty") as error_info:
+        parse_cli_args([*dry_run_args, str(input_dir), "-o", "   "])
+
+    assert error_info.value.exit_code == 2
+
+
+def test_dangling_output_symlink_without_overwrite_is_rejected(tmp_path: pathlib.Path) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    missing_target = tmp_path / "never-written.mp4"
+    output_path = tmp_path / "timelapse.mp4"
+    output_path.symlink_to(missing_target)
+    assert not output_path.exists()
+
+    with pytest.raises(CliValidationError, match="already exists; pass --overwrite") as error_info:
+        parse_cli_args([str(input_dir), "-o", str(output_path)])
+
+    assert error_info.value.exit_code == 2
+
+
+def test_dangling_output_symlink_with_overwrite_is_accepted(tmp_path: pathlib.Path) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+    output_path.symlink_to(tmp_path / "never-written.mp4")
+
+    config = parse_cli_args([str(input_dir), "-o", str(output_path), "--overwrite"])
+
+    assert config.output.output_path == output_path
+    assert config.output.overwrite is True
+
+
+def test_dangling_output_symlink_is_accepted_in_dry_run(tmp_path: pathlib.Path) -> None:
+    input_dir = tmp_path / "photos"
+    input_dir.mkdir()
+    output_path = tmp_path / "timelapse.mp4"
+    output_path.symlink_to(tmp_path / "never-written.mp4")
+
+    config = parse_cli_args(["--dry-run", str(input_dir), "-o", str(output_path)])
+
+    assert config.output.output_path == output_path
+    assert config.output.overwrite is False
+
+
+@pytest.mark.parametrize(
+    ("option_entry",),
+    [
+        pytest.param("<input_dir>", id="input-dir"),
+        pytest.param("-o, --output <path>", id="output"),
+        pytest.param("--overwrite", id="overwrite"),
+        pytest.param("--no-recursive", id="no-recursive"),
+        pytest.param("--skip-invalid", id="skip-invalid"),
+        pytest.param("--take-window <expr>", id="take-window"),
+        pytest.param("--skip-window <expr>", id="skip-window"),
+        pytest.param("--dry-run", id="dry-run"),
+        pytest.param("--cadence <duration>", id="cadence"),
+        pytest.param("--gap-multiplier <float>", id="gap-multiplier"),
+        pytest.param("--gap-mode {slate,none}", id="gap-mode"),
+        pytest.param("--gap-slate-seconds <float>", id="gap-slate-seconds"),
+        pytest.param("--normalize-exposure", id="normalize-exposure"),
+        pytest.param("--max-ev-shift <float>", id="max-ev-shift"),
+        pytest.param("--aspect-mismatch {pad,crop,fail}", id="aspect-mismatch"),
+        pytest.param("--pad-mode {blur,color}", id="pad-mode"),
+        pytest.param("--pad-color <#RRGGBB>", id="pad-color"),
+        pytest.param("--resolution <preset|WxH>", id="resolution"),
+        pytest.param("--fps <number>", id="fps"),
+        pytest.param("--codec {h264,h265}", id="codec"),
+        pytest.param("--crf <int>", id="crf"),
+        pytest.param("--lang {en,de}", id="lang"),
+        pytest.param("--no-timestamp", id="no-timestamp"),
+        pytest.param("--no-day-dial", id="no-day-dial"),
+        pytest.param(
+            "--timestamp-position {bottom-left,bottom-right,top-left,top-right}",
+            id="timestamp-position",
+        ),
+        pytest.param(
+            "--dial-position {bottom-left,bottom-right,top-left,top-right}",
+            id="dial-position",
+        ),
+        pytest.param("--timestamp-scale <float>", id="timestamp-scale"),
+        pytest.param("--dial-scale <float>", id="dial-scale"),
+        pytest.param("--workers <int>", id="workers"),
+        pytest.param("--no-progress", id="no-progress"),
+    ],
+)
+def test_help_text_registers_every_documented_option(option_entry: str) -> None:
+    # Only a dedicated entry line starts at exactly two spaces with the option itself and
+    # then ends or continues with its help text; argparse indents wrapped help prose much
+    # further, so prose mentioning another flag can never satisfy this check.
+    entry_indent = "  "
+    entry_tokens = [
+        help_line.removeprefix(entry_indent)
+        for help_line in _build_argument_parser().format_help().splitlines()
+        if help_line.startswith(entry_indent)
+    ]
+
+    assert any(
+        entry_token == option_entry or entry_token.startswith(f"{option_entry} ")
+        for entry_token in entry_tokens
+    )

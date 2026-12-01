@@ -8,11 +8,15 @@ import PIL.ImageDraw
 
 from ._fonts import load_monospace_font
 from ._localization import format_localized_timestamp
-from ._models import FrameDimensions, OverlayConfig, OverlayCorner, OverlayPlacement
-
-SECONDS_PER_MINUTE = 60
-SECONDS_PER_HOUR = 3600
-SECONDS_PER_DAY = 86400
+from ._models import (
+    SECONDS_PER_DAY,
+    SECONDS_PER_HOUR,
+    SECONDS_PER_MINUTE,
+    FrameDimensions,
+    OverlayConfig,
+    OverlayCorner,
+    OverlayPlacement,
+)
 
 # Video Frames are 8-bit sRGB triples, the pixel format the encoder consumes.
 OUTPUT_IMAGE_MODE = "RGB"
