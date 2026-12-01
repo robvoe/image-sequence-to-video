@@ -155,7 +155,10 @@ def _parse_exif_datetime(value: object) -> datetime.datetime | None:
 def _read_subsecond_microseconds(value: object) -> int:
     """Return a sub-second tag as microseconds, right-padding its digits."""
     text = _strip_exif_text(value)
-    if text is None or not text.isdigit():
+    # A sub-second tag is an ASCII decimal fraction; Unicode digits that
+    # `str.isdecimal()` also accepts (Arabic-Indic, fullwidth) or `int()` rejects
+    # outright (superscripts) are not EXIF fractions and read as no sub-second.
+    if text is None or not text.isascii() or not text.isdecimal():
         return 0
     padded_digits = text.ljust(SUBSECOND_DIGIT_COUNT, "0")[:SUBSECOND_DIGIT_COUNT]
     return int(padded_digits)

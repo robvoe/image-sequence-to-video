@@ -7,6 +7,7 @@ import pathlib
 from ._errors import InvalidImageError
 from ._exif import read_source_image_record
 from ._models import DiscoveredFile, ScanResult, SourceImageRecord
+from ._warnings import CategoryWarningAggregator
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +18,10 @@ IMAGE_FILE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".
 # `**/*` descends into every subdirectory, `*` stays on the top level only.
 RECURSIVE_GLOB_PATTERN = "**/*"
 TOP_LEVEL_GLOB_PATTERN = "*"
+
+# One WARNING per skip reason keeps console volume constant however many Source
+# Images a sequence holds; the per-file evidence is logged at DEBUG instead.
+SKIPPED_INVALID_SUMMARY_TEMPLATE = "Skipped invalid Source Images: {count} ({reason})"
 
 
 def discover_candidate_files(
@@ -51,12 +56,15 @@ def scan_source_images(
     candidates: collections.abc.Sequence[DiscoveredFile],
     *,
     skip_invalid: bool = False,
+    on_candidate_scanned: collections.abc.Callable[[], None] | None = None,
 ) -> ScanResult:
     """Read every candidate's capture metadata in the given order.
 
     Args:
         candidates: Discovered files, normally in relative POSIX path order.
         skip_invalid: Warn and skip invalid files instead of failing fast.
+        on_candidate_scanned: Progress hook invoked once per completed candidate,
+            so a fail-fast abort leaves it at the candidates read before the failure.
 
     Returns:
         The valid records in candidate order plus the number of skipped files.
@@ -66,16 +74,60 @@ def scan_source_images(
     """
     records: list[SourceImageRecord] = []
     skipped_invalid_count = 0
+    aggregator = CategoryWarningAggregator(logger)
     for candidate in candidates:
-        try:
-            records.append(read_source_image_record(candidate))
-        except InvalidImageError as error:
-            if not skip_invalid:
-                raise
-            logger.warning(
-                "Skipping invalid Source Image %s (%s)",
-                candidate.relative_posix_path,
-                error,
-            )
+        record = _read_candidate_or_skip(
+            candidate,
+            skip_invalid=skip_invalid,
+            aggregator=aggregator,
+        )
+        if record is None:
             skipped_invalid_count += 1
+        else:
+            records.append(record)
+        _notify_candidate_scanned(on_candidate_scanned)
+    aggregator.emit_summaries(_format_skipped_invalid_summary)
     return ScanResult(records=tuple(records), skipped_invalid_count=skipped_invalid_count)
+
+
+def _read_candidate_or_skip(
+    candidate: DiscoveredFile,
+    *,
+    skip_invalid: bool,
+    aggregator: CategoryWarningAggregator,
+) -> SourceImageRecord | None:
+    """Return one candidate's record, or `None` after recording why it is skipped.
+
+    Args:
+        candidate: The candidate to read.
+        skip_invalid: Record the failure and return `None` instead of raising.
+        aggregator: Collector that logs the skip and counts it per reason.
+
+    Returns:
+        The Source Image record, or `None` when the candidate was skipped.
+
+    Raises:
+        InvalidImageError: The candidate's own error when `skip_invalid` is `False`.
+    """
+    try:
+        return read_source_image_record(candidate)
+    except InvalidImageError as error:
+        if not skip_invalid:
+            raise
+        # Only the relative POSIX path is recorded, so the DEBUG line never leaks a
+        # host filesystem root and the WARNING can stay a plain per-reason count.
+        aggregator.record_item(error.reason, candidate.relative_posix_path)
+        return None
+
+
+def _notify_candidate_scanned(
+    on_candidate_scanned: collections.abc.Callable[[], None] | None,
+) -> None:
+    """Invoke the optional per-candidate progress hook."""
+    if on_candidate_scanned is not None:
+        on_candidate_scanned()
+
+
+def _format_skipped_invalid_summary(reason: str, count: int) -> str:
+    """Render the aggregated Pass-1 skip WARNING for one skip reason and its count."""
+    return SKIPPED_INVALID_SUMMARY_TEMPLATE.format(count=count, reason=reason)

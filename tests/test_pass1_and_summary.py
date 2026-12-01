@@ -2,13 +2,20 @@
 
 import dataclasses
 import datetime
+import logging
+import math
 import pathlib
 
 import PIL.ExifTags
 import PIL.Image
 import pytest
 
-from i2v._errors import AspectMismatchError, InsufficientSequenceError, InvalidImageError
+from i2v._errors import (
+    AspectMismatchError,
+    EmptyCaptureScheduleError,
+    InsufficientSequenceError,
+    InvalidImageError,
+)
 from i2v._models import (
     AspectMismatchPolicy,
     CadenceAnalysis,
@@ -29,9 +36,12 @@ from i2v._models import (
     SequencePlan,
     SourceImageRecord,
     TemporalGap,
+    WindowConfig,
 )
 from i2v._pass1 import run_pass1
+from i2v._progress import ProgressController
 from i2v._summary import format_sequence_summary
+from i2v._windows import parse_capture_window_rule
 
 # Which fields the composition test pins: valid count, skipped count, cadence,
 # configured flag, gap count, output canvas, exposure flag, slate frames, total
@@ -782,6 +792,443 @@ def test_run_pass1_propagates_invalid_image_error_without_skip_invalid(
     assert error_info.value.offending_path == tmp_path / expected_offending_relative_path
 
 
+# Which fields the Capture Window retention test pins: retained count, filtered
+# count, cadence, gap count, output canvas, and the retained relative path order.
+# Each fixture deviates the stage it claims to pin, so the assertion fails if the
+# out-of-window Source Images ever reach a downstream stage again.
+EXPECTED_WINDOW_PLAN_FIELDS_TYPE = tuple[
+    int,
+    int,
+    datetime.timedelta,
+    int,
+    FrameDimensions,
+    tuple[str, ...],
+]
+
+
+@pytest.mark.parametrize(
+    ("image_files", "window_config", "expected_plan_fields", "expected_reference_ev"),
+    [
+        pytest.param(
+            (
+                (
+                    "IMG_0001.JPG",
+                    1000,
+                    1500,
+                    {0x9003: "2024:05:01 06:00:00", 0x829A: 0.001, 0x829D: 8.0, 0x8827: 1600},
+                ),
+                (
+                    "IMG_0002.JPG",
+                    1000,
+                    1500,
+                    {0x9003: "2024:05:01 06:01:00", 0x829A: 0.001, 0x829D: 8.0, 0x8827: 1600},
+                ),
+                (
+                    "IMG_0003.JPG",
+                    1000,
+                    1500,
+                    {0x9003: "2024:05:01 06:02:00", 0x829A: 0.001, 0x829D: 8.0, 0x8827: 1600},
+                ),
+                (
+                    "IMG_0004.JPG",
+                    1000,
+                    1500,
+                    {0x9003: "2024:05:01 06:03:00", 0x829A: 0.001, 0x829D: 8.0, 0x8827: 1600},
+                ),
+                (
+                    "IMG_0005.JPG",
+                    1000,
+                    1500,
+                    {0x9003: "2024:05:01 06:04:00", 0x829A: 0.001, 0x829D: 8.0, 0x8827: 1600},
+                ),
+                (
+                    "IMG_0006.JPG",
+                    1500,
+                    1000,
+                    {0x9003: "2024:05:01 08:00:00", 0x829A: 0.01, 0x829D: 2.8, 0x8827: 100},
+                ),
+                (
+                    "IMG_0007.JPG",
+                    1500,
+                    1000,
+                    {0x9003: "2024:05:01 08:10:00", 0x829A: 0.01, 0x829D: 2.8, 0x8827: 100},
+                ),
+                (
+                    "IMG_0008.JPG",
+                    1500,
+                    1000,
+                    {0x9003: "2024:05:01 08:20:00", 0x829A: 0.01, 0x829D: 2.8, 0x8827: 100},
+                ),
+            ),
+            WindowConfig(take_rules=(parse_capture_window_rule("wed 08:00-10:00"),)),
+            (
+                3,
+                5,
+                datetime.timedelta(minutes=10),
+                0,
+                FrameDimensions(width=1080, height=720),
+                ("IMG_0006.JPG", "IMG_0007.JPG", "IMG_0008.JPG"),
+            ),
+            math.log2(2.8**2 / 0.01) - math.log2(100 / 100),
+            id="take-window-keeps-canvas-cadence-gaps-and-reference-exposure-retained-only",
+        ),
+        pytest.param(
+            (
+                (
+                    "IMG_0001.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 06:00:00", 0x829A: 0.01, 0x829D: 2.8, 0x8827: 100},
+                ),
+                (
+                    "IMG_0002.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 06:10:00", 0x829A: 0.01, 0x829D: 2.8, 0x8827: 100},
+                ),
+                (
+                    "IMG_0003.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 12:00:00", 0x829A: 0.001, 0x829D: 8.0, 0x8827: 1600},
+                ),
+                (
+                    "IMG_0004.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 12:01:00", 0x829A: 0.001, 0x829D: 8.0, 0x8827: 1600},
+                ),
+                (
+                    "IMG_0005.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 12:02:00", 0x829A: 0.001, 0x829D: 8.0, 0x8827: 1600},
+                ),
+                (
+                    "IMG_0006.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 12:03:00", 0x829A: 0.001, 0x829D: 8.0, 0x8827: 1600},
+                ),
+            ),
+            WindowConfig(skip_rules=(parse_capture_window_rule("wed 11:00-13:00"),)),
+            (
+                2,
+                4,
+                datetime.timedelta(minutes=10),
+                0,
+                FrameDimensions(width=640, height=480),
+                ("IMG_0001.JPG", "IMG_0002.JPG"),
+            ),
+            math.log2(2.8**2 / 0.01) - math.log2(100 / 100),
+            id="skip-only-window-keeps-cadence-and-reference-exposure-retained-only",
+        ),
+    ],
+)
+def test_run_pass1_retains_only_capture_window_source_images(
+    tmp_path: pathlib.Path,
+    image_files: tuple[tuple[str, int, int, dict[int, object]], ...],
+    window_config: WindowConfig,
+    expected_plan_fields: EXPECTED_WINDOW_PLAN_FIELDS_TYPE,
+    expected_reference_ev: float,
+) -> None:
+    for relative_path, width, height, exif_tags in image_files:
+        image_path = tmp_path / relative_path
+        image = PIL.Image.new("RGB", (width, height), (10, 20, 30))
+        exif = PIL.Image.Exif()
+        exif[PIL.ExifTags.IFD.Exif] = exif_tags
+        image.save(image_path, format="JPEG", exif=exif.tobytes())
+
+    config = RenderConfig(
+        scan=ScanConfig(input_dir=tmp_path),
+        windows=window_config,
+        exposure=ExposureConfig(normalize_exposure=True),
+    )
+
+    plan = run_pass1(config)
+
+    assert (
+        len(plan.sorted_records),
+        plan.filtered_window_count,
+        plan.cadence_analysis.capture_cadence,
+        len(plan.cadence_analysis.temporal_gaps),
+        plan.dimension_plan.output_dimensions,
+        tuple(record.relative_posix_path for record in plan.sorted_records),
+    ) == expected_plan_fields
+    # The Reference Exposure is the P90 of the retained images only, so an
+    # out-of-window exposure can never anchor Exposure Normalization.
+    assert plan.exposure_plan.reference_exposure_ev == pytest.approx(expected_reference_ev)
+    assert len(plan.exposure_plan.frame_gains) == len(plan.sorted_records)
+
+
+@pytest.mark.parametrize(
+    ("image_files", "window_config", "expected_plan_fields"),
+    [
+        pytest.param(
+            (
+                (
+                    "IMG_0001.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 08:00:00", 0x829A: 0.01, 0x829D: 2.8, 0x8827: 100},
+                ),
+                (
+                    "IMG_0002.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 08:30:00", 0x829A: 0.01, 0x829D: 2.8, 0x8827: 100},
+                ),
+                (
+                    "IMG_0003.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 17:10:00", 0x829A: 0.01, 0x829D: 2.8, 0x8827: 100},
+                ),
+                (
+                    "IMG_0004.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 17:40:00", 0x829A: 0.01, 0x829D: 2.8, 0x8827: 100},
+                ),
+            ),
+            WindowConfig(
+                take_rules=(parse_capture_window_rule("wed"),),
+                skip_rules=(parse_capture_window_rule("wed 09:00-17:00"),),
+            ),
+            (
+                4,
+                0,
+                datetime.timedelta(minutes=30),
+                0,
+                4,
+                ("IMG_0001.JPG", "IMG_0002.JPG", "IMG_0003.JPG", "IMG_0004.JPG"),
+            ),
+            id="scheduled-exclusion-shrinks-the-measured-active-elapsed-time",
+        ),
+    ],
+)
+def test_run_pass1_measures_cadence_inside_the_active_capture_schedule(
+    tmp_path: pathlib.Path,
+    image_files: tuple[tuple[str, int, int, dict[int, object]], ...],
+    window_config: WindowConfig,
+    expected_plan_fields: tuple[
+        int,
+        int,
+        datetime.timedelta,
+        int,
+        int,
+        tuple[str, ...],
+    ],
+) -> None:
+    for relative_path, width, height, exif_tags in image_files:
+        image_path = tmp_path / relative_path
+        image = PIL.Image.new("RGB", (width, height), (10, 20, 30))
+        exif = PIL.Image.Exif()
+        exif[PIL.ExifTags.IFD.Exif] = exif_tags
+        image.save(image_path, format="JPEG", exif=exif.tobytes())
+
+    config = RenderConfig(scan=ScanConfig(input_dir=tmp_path), windows=window_config)
+
+    plan = run_pass1(config)
+
+    # Every image lies inside the active weekly schedule, so the filtered count stays
+    # zero and only the `Δt_active` integral can explain the missing Temporal Gap:
+    # the wall-clock 8h 40m hour pairs are stitched by the 09:00-17:00 exclusion.
+    assert (
+        len(plan.sorted_records),
+        plan.filtered_window_count,
+        plan.cadence_analysis.capture_cadence,
+        len(plan.cadence_analysis.temporal_gaps),
+        plan.total_video_frames,
+        tuple(record.relative_posix_path for record in plan.sorted_records),
+    ) == expected_plan_fields
+
+
+@pytest.mark.parametrize(
+    ("image_files", "raw_files", "window_config"),
+    [
+        pytest.param(
+            (),
+            (("IMG_0001.JPG", b"corrupt image bytes"),),
+            WindowConfig(
+                take_rules=(parse_capture_window_rule("mon 08:00-12:00"),),
+                skip_rules=(parse_capture_window_rule("mon"),),
+            ),
+            id="take-window-fully-skipped",
+        ),
+        pytest.param(
+            (),
+            (),
+            WindowConfig(skip_rules=(parse_capture_window_rule("mon-sun"),)),
+            id="every-weekday-skipped",
+        ),
+    ],
+)
+def test_run_pass1_rejects_a_capture_schedule_with_zero_active_minutes(
+    tmp_path: pathlib.Path,
+    image_files: tuple[tuple[str, int, int, dict[int, object]], ...],
+    raw_files: tuple[tuple[str, bytes], ...],
+    window_config: WindowConfig,
+) -> None:
+    for relative_path, width, height, exif_tags in image_files:
+        image_path = tmp_path / relative_path
+        image = PIL.Image.new("RGB", (width, height), (10, 20, 30))
+        exif = PIL.Image.Exif()
+        exif[PIL.ExifTags.IFD.Exif] = exif_tags
+        image.save(image_path, format="JPEG", exif=exif.tobytes())
+    for raw_relative_path, raw_bytes in raw_files:
+        (tmp_path / raw_relative_path).write_bytes(raw_bytes)
+
+    config = RenderConfig(scan=ScanConfig(input_dir=tmp_path), windows=window_config)
+
+    # The corrupt candidate proves the schedule is rejected before any header scan.
+    with pytest.raises(EmptyCaptureScheduleError, match="zero active minutes"):
+        run_pass1(config)
+
+
+@pytest.mark.parametrize(
+    ("image_files", "window_config"),
+    [
+        pytest.param(
+            (
+                (
+                    "IMG_0001.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 09:00:00"},
+                ),
+                (
+                    "IMG_0002.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 11:00:00"},
+                ),
+                (
+                    "IMG_0003.JPG",
+                    640,
+                    480,
+                    {0x9003: "2024:05:01 12:00:00"},
+                ),
+            ),
+            WindowConfig(take_rules=(parse_capture_window_rule("wed 09:00-10:00"),)),
+            id="one-image-inside-the-take-window",
+        ),
+    ],
+)
+def test_run_pass1_rejects_fewer_than_two_window_retained_images(
+    tmp_path: pathlib.Path,
+    image_files: tuple[tuple[str, int, int, dict[int, object]], ...],
+    window_config: WindowConfig,
+) -> None:
+    for relative_path, width, height, exif_tags in image_files:
+        image_path = tmp_path / relative_path
+        image = PIL.Image.new("RGB", (width, height), (10, 20, 30))
+        exif = PIL.Image.Exif()
+        exif[PIL.ExifTags.IFD.Exif] = exif_tags
+        image.save(image_path, format="JPEG", exif=exif.tobytes())
+
+    config = RenderConfig(scan=ScanConfig(input_dir=tmp_path), windows=window_config)
+
+    with pytest.raises(InsufficientSequenceError, match="at least 2 valid Source Images"):
+        run_pass1(config)
+
+
+@pytest.mark.parametrize(
+    ("dry_run", "expected_leave"),
+    [
+        pytest.param(True, False, id="dry-run-clears-the-pass-1-bar"),
+        pytest.param(False, True, id="full-run-keeps-the-pass-1-bar"),
+    ],
+)
+def test_run_pass1_advances_the_pass1_bar_over_every_candidate(
+    tmp_path: pathlib.Path,
+    dry_run: bool,
+    expected_leave: bool,
+) -> None:
+    for relative_path, timestamp in (
+        ("IMG_0001.JPG", "2024:05:01 08:00:00"),
+        ("IMG_0002.JPG", "2024:05:01 08:10:00"),
+        ("IMG_0003.JPG", "2024:05:01 08:20:00"),
+    ):
+        image_path = tmp_path / relative_path
+        image = PIL.Image.new("RGB", (640, 480), (10, 20, 30))
+        exif = PIL.Image.Exif()
+        exif[PIL.ExifTags.IFD.Exif] = {0x9003: timestamp}
+        image.save(image_path, format="JPEG", exif=exif.tobytes())
+    (tmp_path / "IMG_0004.JPG").write_bytes(b"corrupt image bytes")
+
+    config = RenderConfig(
+        scan=ScanConfig(input_dir=tmp_path, skip_invalid=True, dry_run=dry_run),
+    )
+
+    progress = ProgressController(enabled=False)
+    run_pass1(config, progress=progress)
+
+    pass1_bar = progress.opened_bars[0]
+    # The bar counts every discovered candidate, not only the valid ones.
+    assert pass1_bar.completed == 4
+    assert pass1_bar.total == 4
+    assert pass1_bar.leave is expected_leave
+
+
+@pytest.mark.parametrize(
+    ("image_files",),
+    [
+        pytest.param(
+            (
+                (
+                    "IMG_0001.JPG",
+                    1920,
+                    1440,
+                    {0x9003: "2024:05:01 08:00:00"},
+                ),
+                (
+                    "IMG_0002.JPG",
+                    1920,
+                    1440,
+                    {0x9003: "2024:05:01 08:10:00"},
+                ),
+                (
+                    "IMG_0003.JPG",
+                    1920,
+                    1080,
+                    {0x9003: "2024:05:01 08:20:00"},
+                ),
+            ),
+            id="one-sixteen-by-nine-image-against-four-by-three-dominant",
+        ),
+    ],
+)
+def test_run_pass1_warns_once_per_non_target_aspect_ratio_group(
+    tmp_path: pathlib.Path,
+    image_files: tuple[tuple[str, int, int, dict[int, object]], ...],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    for relative_path, width, height, exif_tags in image_files:
+        image_path = tmp_path / relative_path
+        image = PIL.Image.new("RGB", (width, height), (10, 20, 30))
+        exif = PIL.Image.Exif()
+        exif[PIL.ExifTags.IFD.Exif] = exif_tags
+        image.save(image_path, format="JPEG", exif=exif.tobytes())
+
+    config = RenderConfig(
+        scan=ScanConfig(input_dir=tmp_path, dry_run=True),
+        output=OutputConfig(aspect_mismatch=AspectMismatchPolicy.PAD),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="i2v._dimensions"):
+        plan = run_pass1(config)
+
+    warning_messages = [
+        record.getMessage() for record in caplog.records if record.levelno == logging.WARNING
+    ]
+    assert len(plan.dimension_plan.mismatched_indices) == 1
+    assert warning_messages == [
+        "Source Images deviating from the target aspect ratio 1.3333 "
+        "by more than 0.5% in aspect-ratio group 1920x1080: 1"
+    ]
+
+
 @pytest.mark.parametrize(
     ("plan", "config", "expected_summary"),
     [
@@ -1423,3 +1870,106 @@ def test_format_sequence_summary_renders_exact_report(
     assert summary == expected_summary
     assert not summary.endswith("\n")
     assert "/photos" not in summary
+
+
+@pytest.mark.parametrize(
+    (
+        "window_config",
+        "filtered_window_count",
+        "expected_header_line",
+        "expected_capture_windows_line",
+    ),
+    [
+        pytest.param(
+            WindowConfig(
+                take_rules=(
+                    parse_capture_window_rule("mon-fri 08:00-17:00"),
+                    parse_capture_window_rule("sat 10:00-14:00"),
+                ),
+                skip_rules=(parse_capture_window_rule("sun"),),
+            ),
+            2,
+            "Image Sequence: 3 Source Images, 0 skipped, 2 filtered",
+            "Capture Windows: take: mon-fri 08:00-17:00, sat 10:00-14:00; skip: sun",
+            id="take-and-skip-clauses-joined",
+        ),
+        pytest.param(
+            WindowConfig(take_rules=(parse_capture_window_rule("mon,wed,fri 06:00-09:30"),)),
+            1,
+            "Image Sequence: 3 Source Images, 0 skipped, 1 filtered",
+            "Capture Windows: take: mon,wed,fri 06:00-09:30",
+            id="take-only-clause",
+        ),
+        pytest.param(
+            WindowConfig(skip_rules=(parse_capture_window_rule("sat-sun"),)),
+            3,
+            "Image Sequence: 3 Source Images, 0 skipped, 3 filtered",
+            "Capture Windows: skip: sat-sun",
+            id="skip-only-clause",
+        ),
+    ],
+)
+def test_format_sequence_summary_reports_configured_capture_windows(
+    window_config: WindowConfig,
+    filtered_window_count: int,
+    expected_header_line: str,
+    expected_capture_windows_line: str,
+) -> None:
+    plan = SequencePlan(
+        sorted_records=(
+            SourceImageRecord(
+                path=pathlib.Path("/photos/IMG_0001.JPG"),
+                relative_posix_path="IMG_0001.JPG",
+                capture_local_time=datetime.datetime(2024, 5, 1, 8, 0),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/IMG_0002.JPG"),
+                relative_posix_path="IMG_0002.JPG",
+                capture_local_time=datetime.datetime(2024, 5, 1, 8, 10),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            ),
+            SourceImageRecord(
+                path=pathlib.Path("/photos/IMG_0003.JPG"),
+                relative_posix_path="IMG_0003.JPG",
+                capture_local_time=datetime.datetime(2024, 5, 1, 8, 20),
+                oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            ),
+        ),
+        skipped_invalid_count=0,
+        cadence_analysis=CadenceAnalysis(
+            capture_cadence=datetime.timedelta(minutes=10),
+            cadence_is_configured=False,
+            temporal_gaps=(),
+        ),
+        dimension_plan=DimensionPlan(
+            output_dimensions=FrameDimensions(width=1280, height=720),
+            dominant_aspect_ratio=1.5,
+            target_aspect_ratio=1.5,
+            mismatched_indices=frozenset(),
+        ),
+        exposure_plan=ExposurePlan(
+            enabled=False,
+            reference_exposure_ev=None,
+            frame_ev_shifts=(0.0, 0.0, 0.0),
+            frame_gains=(1.0, 1.0, 1.0),
+            missing_exposure_count=0,
+            clamped_frame_count=0,
+            assumed_fixed_aperture=False,
+        ),
+        slate_frames_per_gap=20,
+        total_video_frames=3,
+        playback_duration_seconds=0.3,
+        filtered_window_count=filtered_window_count,
+    )
+    config = RenderConfig(scan=ScanConfig(input_dir=pathlib.Path("/photos")), windows=window_config)
+
+    summary = format_sequence_summary(plan, config)
+
+    # The Capture Windows line sits between `Span:` and `Capture Cadence:`.
+    assert summary.split("\n")[:4] == [
+        expected_header_line,
+        "Span: Wed 2024-05-01 08:00 -> Wed 2024-05-01 08:20",
+        expected_capture_windows_line,
+        "Capture Cadence: 10m (inferred)",
+    ]

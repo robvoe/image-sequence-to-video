@@ -2,9 +2,11 @@
 
 import collections.abc
 import dataclasses
+import logging
 
 from ._errors import AspectMismatchError
 from ._models import (
+    ASPECT_RATIO_TOLERANCE,
     EVEN_PIXEL_ALIGNMENT,
     MIN_EXPLICIT_DIMENSION_PIXELS,
     AspectMismatchPolicy,
@@ -13,11 +15,12 @@ from ._models import (
     ResolutionPreset,
     ResolutionSpec,
     SourceImageRecord,
+    are_dimensions_within_aspect_tolerance,
 )
+from ._warnings import CategoryWarningAggregator
 
-# Ratios within 0.5% relative difference count as the same aspect ratio so camera
-# even-pixel rounding never splits one shooting orientation into rival groups.
-ASPECT_RATIO_TOLERANCE = 0.005
+logger = logging.getLogger(__name__)
+
 # A ratio at or above square is treated as landscape, so the preset budget is
 # spent on its long edge; anything below square is portrait and spends it on width.
 LANDSCAPE_ASPECT_RATIO_THRESHOLD = 1.0
@@ -30,13 +33,23 @@ RESOLUTION_PRESET_EDGE_LIMITS: dict[ResolutionPreset, FrameDimensions] = {
     ResolutionPreset.P1440: FrameDimensions(width=2560, height=1440),
     ResolutionPreset.P4K: FrameDimensions(width=3840, height=2160),
 }
+# Per-image evidence stays at DEBUG, so WARNING volume never scales with the
+# sequence length; one category per non-target aspect-ratio group gives exactly
+# one WARNING per group. The group's representative `WxH` doubles as the category
+# label because its pixels are what a reader has to match against the canvas.
+DIMENSIONS_TEMPLATE = "{width}x{height}"
+MISMATCH_GROUP_CATEGORY_TEMPLATE = "aspect-ratio group {dimensions}"
+MISMATCH_GROUP_WARNING_TEMPLATE = (
+    "Source Images deviating from the target aspect ratio {target_aspect_ratio:.4f} "
+    "by more than {tolerance:.1%} in {category}: {count}"
+)
 
 
 @dataclasses.dataclass(slots=True)
 class _AspectRatioGroup:
-    """Collect the 0-based indices of records sharing one chronological anchor ratio."""
+    """Collect the 0-based indices of records sharing one chronological anchor geometry."""
 
-    anchor_ratio: float
+    anchor_dimensions: FrameDimensions
     member_indices: list[int]
 
 
@@ -76,12 +89,26 @@ def resolve_aspect_and_dimensions(
         output_dimensions,
         dominant_aspect_ratio,
     )
-    mismatched_indices = _collect_mismatched_indices(sorted_records, target_aspect_ratio)
+    # Grouping and mismatch collection measure the same integer dimensions, so the
+    # 0.5% boundary is decided once instead of by two differently rounded floats.
+    target_reference_dimensions = _resolve_target_reference_dimensions(
+        resolution_spec,
+        output_dimensions,
+        representative.oriented_dimensions,
+    )
+    mismatched_indices = _collect_mismatched_indices(sorted_records, target_reference_dimensions)
     if mismatched_indices and mismatch_policy is AspectMismatchPolicy.FAIL:
         raise AspectMismatchError(
             f"Source Images deviating from the target aspect ratio {target_aspect_ratio:.4f} "
             f"by more than {ASPECT_RATIO_TOLERANCE:.1%}: {len(mismatched_indices)}; "
             f"use --aspect-mismatch pad or --aspect-mismatch crop to conform them"
+        )
+    if mismatched_indices and mismatch_policy is AspectMismatchPolicy.PAD:
+        _emit_pad_mismatch_diagnostics(
+            sorted_records,
+            aspect_groups,
+            mismatched_indices,
+            target_aspect_ratio,
         )
     return DimensionPlan(
         output_dimensions=output_dimensions,
@@ -97,11 +124,13 @@ def _group_records_by_aspect_ratio(
     """Assign each record to the first tolerance-compatible group or open a new one."""
     aspect_groups: list[_AspectRatioGroup] = []
     for index, record in enumerate(sorted_records):
-        aspect_ratio = record.oriented_dimensions.aspect_ratio
-        matching_group = _find_matching_group(aspect_groups, aspect_ratio)
+        matching_group = _find_matching_group(aspect_groups, record.oriented_dimensions)
         if matching_group is None:
             aspect_groups.append(
-                _AspectRatioGroup(anchor_ratio=aspect_ratio, member_indices=[index])
+                _AspectRatioGroup(
+                    anchor_dimensions=record.oriented_dimensions,
+                    member_indices=[index],
+                )
             )
             continue
         matching_group.member_indices.append(index)
@@ -110,22 +139,17 @@ def _group_records_by_aspect_ratio(
 
 def _find_matching_group(
     aspect_groups: collections.abc.Sequence[_AspectRatioGroup],
-    aspect_ratio: float,
+    dimensions: FrameDimensions,
 ) -> _AspectRatioGroup | None:
-    """Return the first group whose anchor ratio is within tolerance of the ratio."""
+    """Return the first group whose anchor geometry is within tolerance of the dimensions."""
     return next(
         (
             aspect_group
             for aspect_group in aspect_groups
-            if _is_within_aspect_tolerance(aspect_ratio, aspect_group.anchor_ratio)
+            if are_dimensions_within_aspect_tolerance(dimensions, aspect_group.anchor_dimensions)
         ),
         None,
     )
-
-
-def _is_within_aspect_tolerance(aspect_ratio: float, reference_ratio: float) -> bool:
-    """Return whether the ratio differs from the reference by at most the tolerance."""
-    return abs(aspect_ratio - reference_ratio) / reference_ratio <= ASPECT_RATIO_TOLERANCE
 
 
 def _select_dominant_group(
@@ -157,14 +181,14 @@ def _max_group_pixel_area(
 
 
 def _select_representative_index(
-    dominant_group: _AspectRatioGroup,
+    aspect_group: _AspectRatioGroup,
     sorted_records: collections.abc.Sequence[SourceImageRecord],
 ) -> int:
     """Return the largest-area member index, ties broken by the earliest index."""
     # The negated index spells the earliest-record tie-break out instead of relying
     # on the order in which member indices were appended.
     return max(
-        dominant_group.member_indices,
+        aspect_group.member_indices,
         key=lambda index: (sorted_records[index].oriented_dimensions.pixel_area, -index),
     )
 
@@ -244,16 +268,101 @@ def _resolve_target_aspect_ratio(
     return output_dimensions.aspect_ratio
 
 
+def _resolve_target_reference_dimensions(
+    resolution_spec: ResolutionSpec,
+    output_dimensions: FrameDimensions,
+    dominant_dimensions: FrameDimensions,
+) -> FrameDimensions:
+    """Return the geometry every record's aspect ratio is compared against.
+
+    Args:
+        resolution_spec: The requested preset or explicit output dimensions.
+        output_dimensions: The resolved output canvas.
+        dominant_dimensions: The dominant group's representative oriented dimensions.
+
+    Returns:
+        The explicit canvas geometry, or the dominant representative's geometry.
+    """
+    if resolution_spec.explicit_dimensions is None:
+        return dominant_dimensions
+    return output_dimensions
+
+
 def _collect_mismatched_indices(
     sorted_records: collections.abc.Sequence[SourceImageRecord],
-    target_aspect_ratio: float,
+    target_reference_dimensions: FrameDimensions,
 ) -> frozenset[int]:
-    """Return the 0-based indices of the records deviating from the target ratio."""
+    """Return the 0-based indices of the records deviating from the target geometry."""
     return frozenset(
         index
         for index, record in enumerate(sorted_records)
-        if not _is_within_aspect_tolerance(
-            record.oriented_dimensions.aspect_ratio,
-            target_aspect_ratio,
+        if not are_dimensions_within_aspect_tolerance(
+            record.oriented_dimensions,
+            target_reference_dimensions,
         )
     )
+
+
+def _emit_pad_mismatch_diagnostics(
+    sorted_records: collections.abc.Sequence[SourceImageRecord],
+    aspect_groups: collections.abc.Sequence[_AspectRatioGroup],
+    mismatched_indices: frozenset[int],
+    target_aspect_ratio: float,
+) -> None:
+    """Log every padded record at DEBUG and one WARNING per non-target aspect-ratio group.
+
+    Args:
+        sorted_records: The valid Source Images in chronological order.
+        aspect_groups: The aspect-ratio groups the records were assigned to.
+        mismatched_indices: The 0-based indices deviating from the target geometry.
+        target_aspect_ratio: The target ratio named in each summary.
+    """
+    aggregator = CategoryWarningAggregator(logger)
+    for aspect_group in aspect_groups:
+        group_indices = sorted(
+            index for index in aspect_group.member_indices if index in mismatched_indices
+        )
+        if not group_indices:
+            continue
+        category = _format_group_category(aspect_group, sorted_records)
+        for index in group_indices:
+            record = sorted_records[index]
+            aggregator.record_item(
+                category,
+                record.relative_posix_path,
+                _format_dimensions(record.oriented_dimensions),
+            )
+    aggregator.emit_summaries(_build_group_summary_formatter(target_aspect_ratio))
+
+
+def _format_group_category(
+    aspect_group: _AspectRatioGroup,
+    sorted_records: collections.abc.Sequence[SourceImageRecord],
+) -> str:
+    """Return the category label naming a group by its representative dimensions."""
+    representative_index = _select_representative_index(aspect_group, sorted_records)
+    representative_dimensions = sorted_records[representative_index].oriented_dimensions
+    return MISMATCH_GROUP_CATEGORY_TEMPLATE.format(
+        dimensions=_format_dimensions(representative_dimensions)
+    )
+
+
+def _format_dimensions(dimensions: FrameDimensions) -> str:
+    """Return the dimensions as a `WxH` label."""
+    return DIMENSIONS_TEMPLATE.format(width=dimensions.width, height=dimensions.height)
+
+
+def _build_group_summary_formatter(
+    target_aspect_ratio: float,
+) -> collections.abc.Callable[[str, int], str]:
+    """Return the summary renderer that names one run's target canvas ratio."""
+
+    def format_summary(category: str, count: int) -> str:
+        return MISMATCH_GROUP_WARNING_TEMPLATE.format(
+            target_aspect_ratio=target_aspect_ratio,
+            tolerance=ASPECT_RATIO_TOLERANCE,
+            category=category,
+            count=count,
+        )
+
+    return format_summary

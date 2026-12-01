@@ -7,6 +7,7 @@ import math
 import numpy
 
 from ._models import ExposurePlan, SourceImageRecord
+from ._warnings import CategoryWarningAggregator
 
 logger = logging.getLogger(__name__)
 
@@ -23,9 +24,11 @@ IDENTITY_EV_SHIFT = 0.0
 IDENTITY_GAIN = 1.0
 # Gains are linear-light multipliers, so one stop of shift doubles that light.
 GAIN_BASE = 2.0
-MISSING_EXPOSURE_TAGS_WARNING = (
-    "Source Image {relative_posix_path} has no usable EXIF ExposureTime/FNumber/ISO "
-    "triplet; applying a 0 EV shift"
+# Each missing-tag image becomes one DEBUG line, while a single aggregated
+# WARNING keeps Pass-1 console volume constant however long the sequence grows.
+MISSING_EXPOSURE_TAGS_CATEGORY = "no usable EXIF exposure tags"
+MISSING_EXPOSURE_TAGS_SUMMARY_TEMPLATE = (
+    "Source Images with {category}: {count}; each keeps a 0 EV shift"
 )
 NO_USABLE_EXPOSURE_TAGS_WARNING = (
     "no Source Image has a usable EXIF ExposureTime/FNumber/ISO triplet; "
@@ -172,17 +175,13 @@ def _build_enabled_plan(
     assumed_fixed_aperture: bool,
 ) -> ExposurePlan:
     """Shift every usable frame toward the Reference Exposure and collect the rest."""
+    aggregator = CategoryWarningAggregator(logger)
     frame_ev_shifts: list[float] = []
     frame_gains: list[float] = []
-    missing_exposure_count = 0
     clamped_frame_count = 0
     for record, ev100 in zip(records, ev100_values, strict=True):
         if ev100 is None or reference_ev is None:
-            missing_exposure_count += 1
-            warning_message = MISSING_EXPOSURE_TAGS_WARNING.format(
-                relative_posix_path=record.relative_posix_path
-            )
-            logger.warning(warning_message)
+            aggregator.record_item(MISSING_EXPOSURE_TAGS_CATEGORY, record.relative_posix_path)
             frame_ev_shifts.append(IDENTITY_EV_SHIFT)
             frame_gains.append(IDENTITY_GAIN)
             continue
@@ -192,12 +191,18 @@ def _build_enabled_plan(
             clamped_frame_count += 1
         frame_ev_shifts.append(clamped_shift)
         frame_gains.append(GAIN_BASE**clamped_shift)
+    aggregator.emit_summaries(_format_missing_exposure_summary)
     return ExposurePlan(
         enabled=True,
         reference_exposure_ev=reference_ev,
         frame_ev_shifts=tuple(frame_ev_shifts),
         frame_gains=tuple(frame_gains),
-        missing_exposure_count=missing_exposure_count,
+        missing_exposure_count=aggregator.count_for(MISSING_EXPOSURE_TAGS_CATEGORY),
         clamped_frame_count=clamped_frame_count,
         assumed_fixed_aperture=assumed_fixed_aperture,
     )
+
+
+def _format_missing_exposure_summary(category: str, count: int) -> str:
+    """Render the aggregated Pass-1 missing-tag WARNING for one category count."""
+    return MISSING_EXPOSURE_TAGS_SUMMARY_TEMPLATE.format(category=category, count=count)

@@ -8,6 +8,7 @@ import PIL.Image
 import PIL.TiffImagePlugin
 import pytest
 
+import i2v._exif
 from i2v._errors import InvalidImageError
 from i2v._exif import read_source_image_record
 from i2v._models import DiscoveredFile, ExifExposureTags, FrameDimensions
@@ -180,6 +181,68 @@ def test_read_source_image_record_right_pads_subsecond_original(
     )
 
     assert record.capture_local_time == datetime.datetime(2024, 5, 1, 6, 7, 8, expected_microsecond)
+
+
+@pytest.mark.parametrize(
+    ("timestamp_tag", "subsecond_tag", "subsecond_text"),
+    [
+        pytest.param(0x9003, 0x9291, "\u00b2", id="original-superscript-two"),
+        pytest.param(
+            0x9003,
+            0x9291,
+            "\u0661\u0662\u0663",
+            id="original-arabic-indic-digits",
+        ),
+        pytest.param(
+            0x9003,
+            0x9291,
+            "\uff11\uff12\uff13",
+            id="original-fullwidth-digits",
+        ),
+        pytest.param(0x9004, 0x9292, "\u00b2", id="digitized-superscript-two"),
+        pytest.param(
+            0x9004,
+            0x9292,
+            "\u0661\u0662\u0663",
+            id="digitized-arabic-indic-digits",
+        ),
+        pytest.param(
+            0x9004,
+            0x9292,
+            "\uff11\uff12\uff13",
+            id="digitized-fullwidth-digits",
+        ),
+    ],
+)
+def test_read_source_image_record_ignores_non_ascii_subsecond_digits(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timestamp_tag: int,
+    subsecond_tag: int,
+    subsecond_text: str,
+) -> None:
+    image_path = tmp_path / "IMG_0001.JPG"
+    image = PIL.Image.new("RGB", (20, 20), (1, 2, 3))
+    exif = PIL.Image.Exif()
+    exif[PIL.ExifTags.IFD.Exif] = {timestamp_tag: "2024:05:01 06:07:08"}
+    image.save(image_path, format="JPEG", exif=exif.tobytes())
+
+    original_lookup_exif_tag = i2v._exif._lookup_exif_tag
+
+    def lookup_with_non_ascii_subsecond(read_exif: PIL.Image.Exif, tag: int) -> object:
+        if tag == subsecond_tag:
+            return subsecond_text
+        return original_lookup_exif_tag(read_exif, tag)
+
+    # Pillow rewrites non-ASCII tag text to `?` on save, so the raw header text a
+    # third-party writer can leave behind is supplied through the tag lookup.
+    monkeypatch.setattr(i2v._exif, "_lookup_exif_tag", lookup_with_non_ascii_subsecond)
+
+    record = read_source_image_record(
+        DiscoveredFile(path=image_path, relative_posix_path="IMG_0001.JPG")
+    )
+
+    assert record.capture_local_time == datetime.datetime(2024, 5, 1, 6, 7, 8)
 
 
 @pytest.mark.parametrize(

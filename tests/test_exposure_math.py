@@ -16,6 +16,11 @@ from i2v._models import (
 )
 
 
+def messages_at_level(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
+    """Return the formatted messages of every captured record at one log level."""
+    return [record.getMessage() for record in caplog.records if record.levelno == level]
+
+
 @pytest.mark.parametrize(
     ("exposure_time_seconds", "f_number", "iso_speed", "expected_ev100"),
     [
@@ -1151,7 +1156,7 @@ def test_unusable_exposure_tags_zero_the_single_frame(
     expected_missing_path_fragment: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG, logger="i2v._exposure_math"):
         plan = compute_exposure_plan(records, normalize_exposure=True, max_ev_shift=4.0)
 
     assert plan.reference_exposure_ev == pytest.approx(12.85989491575673, abs=1e-9)
@@ -1167,13 +1172,13 @@ def test_unusable_exposure_tags_zero_the_single_frame(
     assert plan.assumed_fixed_aperture is False
     assert len(plan.frame_ev_shifts) == len(plan.frame_gains) == len(records) == 3
 
-    exposure_warnings = [
-        record.getMessage()
-        for record in caplog.records
-        if record.levelno == logging.WARNING and "exposure" in record.getMessage().lower()
+    assert messages_at_level(caplog, logging.DEBUG) == [
+        f"no usable EXIF exposure tags: {expected_missing_path_fragment}"
     ]
-    assert len(exposure_warnings) == 1
-    assert expected_missing_path_fragment in exposure_warnings[0]
+    assert messages_at_level(caplog, logging.WARNING) == [
+        "Source Images with no usable EXIF exposure tags: 1; each keeps a 0 EV shift"
+    ]
+    assert "/photos" not in caplog.text
 
 
 def test_zero_usable_tags_degrade_to_identity(caplog: pytest.LogCaptureFixture) -> None:
@@ -1197,7 +1202,7 @@ def test_zero_usable_tags_degrade_to_identity(caplog: pytest.LogCaptureFixture) 
         ),
     )
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG, logger="i2v._exposure_math"):
         plan = compute_exposure_plan(records, normalize_exposure=True, max_ev_shift=4.0)
 
     assert plan.enabled is True
@@ -1208,13 +1213,252 @@ def test_zero_usable_tags_degrade_to_identity(caplog: pytest.LogCaptureFixture) 
     assert plan.clamped_frame_count == 0
     assert plan.assumed_fixed_aperture is False
     assert len(plan.frame_ev_shifts) == len(plan.frame_gains) == len(records) == 2
-    warning_messages = [
-        record.getMessage() for record in caplog.records if record.levelno == logging.WARNING
+    assert messages_at_level(caplog, logging.DEBUG) == [
+        "no usable EXIF exposure tags: untagged-a.jpg",
+        "no usable EXIF exposure tags: untagged-b.jpg",
     ]
-    assert len(warning_messages) == 3
-    assert sum("untagged-a.jpg" in message for message in warning_messages) == 1
-    assert sum("untagged-b.jpg" in message for message in warning_messages) == 1
-    assert sum(".jpg" not in message for message in warning_messages) == 1
+    assert messages_at_level(caplog, logging.WARNING) == [
+        "no Source Image has a usable EXIF ExposureTime/FNumber/ISO triplet; "
+        "Exposure Normalization falls back to 0 EV shifts",
+        "Source Images with no usable EXIF exposure tags: 2; each keeps a 0 EV shift",
+    ]
+    assert "/photos" not in caplog.text
+
+
+def test_missing_exposure_tags_report_each_relative_path_at_debug_and_one_counted_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    records = (
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0600-dawn.jpg"),
+            relative_posix_path="0600-dawn.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 6, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            exposure_tags=ExifExposureTags(
+                exposure_time_seconds=1 / 30,
+                f_number=4.0,
+                iso_speed=800.0,
+            ),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0700-missing-tags.jpg"),
+            relative_posix_path="0700-missing-tags.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 7, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0800-morning.jpg"),
+            relative_posix_path="0800-morning.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 8, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            exposure_tags=ExifExposureTags(
+                exposure_time_seconds=1 / 250,
+                f_number=8.0,
+                iso_speed=200.0,
+            ),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0900-missing-tags.jpg"),
+            relative_posix_path="0900-missing-tags.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 9, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/1000-late-morning.jpg"),
+            relative_posix_path="1000-late-morning.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 10, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            exposure_tags=ExifExposureTags(
+                exposure_time_seconds=1 / 500,
+                f_number=8.0,
+                iso_speed=100.0,
+            ),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/1100-near-noon.jpg"),
+            relative_posix_path="1100-near-noon.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 11, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            exposure_tags=ExifExposureTags(
+                exposure_time_seconds=1 / 500,
+                f_number=8.0,
+                iso_speed=100.0,
+            ),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/1200-noon.jpg"),
+            relative_posix_path="1200-noon.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 12, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            exposure_tags=ExifExposureTags(
+                exposure_time_seconds=1 / 500,
+                f_number=8.0,
+                iso_speed=100.0,
+            ),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/1300-missing-tags.jpg"),
+            relative_posix_path="1300-missing-tags.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 13, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/1400-afternoon.jpg"),
+            relative_posix_path="1400-afternoon.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 14, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+            exposure_tags=ExifExposureTags(
+                exposure_time_seconds=1 / 500,
+                f_number=8.0,
+                iso_speed=100.0,
+            ),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/1800-missing-tags.jpg"),
+            relative_posix_path="1800-missing-tags.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 18, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="i2v._exposure_math"):
+        plan = compute_exposure_plan(records, normalize_exposure=True, max_ev_shift=4.0)
+
+    assert plan.missing_exposure_count == 4
+    assert len(plan.frame_ev_shifts) == len(plan.frame_gains) == len(records) == 10
+    assert [plan.frame_ev_shifts[index] for index in (1, 3, 7, 9)] == [0.0, 0.0, 0.0, 0.0]
+    assert [plan.frame_gains[index] for index in (1, 3, 7, 9)] == [1.0, 1.0, 1.0, 1.0]
+    assert messages_at_level(caplog, logging.DEBUG) == [
+        "no usable EXIF exposure tags: 0700-missing-tags.jpg",
+        "no usable EXIF exposure tags: 0900-missing-tags.jpg",
+        "no usable EXIF exposure tags: 1300-missing-tags.jpg",
+        "no usable EXIF exposure tags: 1800-missing-tags.jpg",
+    ]
+    assert messages_at_level(caplog, logging.WARNING) == [
+        "Source Images with no usable EXIF exposure tags: 4; each keeps a 0 EV shift"
+    ]
+    assert "/photos" not in caplog.text
+
+
+def test_ten_fully_untagged_images_report_one_debug_line_each_and_two_warnings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    records = (
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0001-untagged.jpg"),
+            relative_posix_path="0001-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 6, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0002-untagged.jpg"),
+            relative_posix_path="0002-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 6, 10),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0003-untagged.jpg"),
+            relative_posix_path="0003-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 6, 20),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0004-untagged.jpg"),
+            relative_posix_path="0004-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 6, 30),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0005-untagged.jpg"),
+            relative_posix_path="0005-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 6, 40),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0006-untagged.jpg"),
+            relative_posix_path="0006-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 6, 50),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0007-untagged.jpg"),
+            relative_posix_path="0007-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 7, 0),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0008-untagged.jpg"),
+            relative_posix_path="0008-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 7, 10),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0009-untagged.jpg"),
+            relative_posix_path="0009-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 7, 20),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+        SourceImageRecord(
+            path=pathlib.Path("/photos/0010-untagged.jpg"),
+            relative_posix_path="0010-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 7, 30),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        ),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="i2v._exposure_math"):
+        plan = compute_exposure_plan(records, normalize_exposure=True, max_ev_shift=4.0)
+
+    assert plan.reference_exposure_ev is None
+    assert plan.missing_exposure_count == 10
+    assert plan.frame_ev_shifts == (0.0,) * 10
+    assert plan.frame_gains == (1.0,) * 10
+    assert messages_at_level(caplog, logging.DEBUG) == [
+        "no usable EXIF exposure tags: 0001-untagged.jpg",
+        "no usable EXIF exposure tags: 0002-untagged.jpg",
+        "no usable EXIF exposure tags: 0003-untagged.jpg",
+        "no usable EXIF exposure tags: 0004-untagged.jpg",
+        "no usable EXIF exposure tags: 0005-untagged.jpg",
+        "no usable EXIF exposure tags: 0006-untagged.jpg",
+        "no usable EXIF exposure tags: 0007-untagged.jpg",
+        "no usable EXIF exposure tags: 0008-untagged.jpg",
+        "no usable EXIF exposure tags: 0009-untagged.jpg",
+        "no usable EXIF exposure tags: 0010-untagged.jpg",
+    ]
+    assert messages_at_level(caplog, logging.WARNING) == [
+        "no Source Image has a usable EXIF ExposureTime/FNumber/ISO triplet; "
+        "Exposure Normalization falls back to 0 EV shifts",
+        "Source Images with no usable EXIF exposure tags: 10; each keeps a 0 EV shift",
+    ]
+    assert "/photos" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "untagged_count",
+    [pytest.param(3, id="three-images"), pytest.param(50, id="fifty-images")],
+)
+def test_warning_count_stays_constant_as_the_sequence_length_grows(
+    untagged_count: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    records = tuple(
+        SourceImageRecord(
+            path=pathlib.Path(f"/photos/{index:04d}-untagged.jpg"),
+            relative_posix_path=f"{index:04d}-untagged.jpg",
+            capture_local_time=datetime.datetime(2024, 5, 1, 6, 0)
+            + datetime.timedelta(minutes=index),
+            oriented_dimensions=FrameDimensions(width=6000, height=4000),
+        )
+        for index in range(untagged_count)
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="i2v._exposure_math"):
+        plan = compute_exposure_plan(records, normalize_exposure=True, max_ev_shift=4.0)
+
+    assert plan.missing_exposure_count == untagged_count
+    assert len(messages_at_level(caplog, logging.DEBUG)) == untagged_count
+    assert len(messages_at_level(caplog, logging.WARNING)) == 2
+    assert "/photos" not in caplog.text
 
 
 def test_disabled_normalization_returns_identity_plan(caplog: pytest.LogCaptureFixture) -> None:

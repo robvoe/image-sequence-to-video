@@ -1,11 +1,13 @@
 """Order Source Images chronologically and infer Capture Cadence with Temporal Gaps."""
 
 import collections.abc
+import dataclasses
 import datetime
 import logging
 
 from ._errors import CadenceInferenceError, InsufficientSequenceError
 from ._models import CadenceAnalysis, GapMode, SourceImageRecord, TemporalGap
+from ._windows import WeeklySchedule, integrate_active_schedule
 
 logger = logging.getLogger(__name__)
 
@@ -18,12 +20,23 @@ MINIMUM_GAP_SLATE_FRAMES = 1
 # Only a strictly positive cadence can measure Temporal Gaps.
 ZERO_DURATION = datetime.timedelta(0)
 # A gap sits between the 0-based sorted pair index `p` and `p + 1`, and
-# `TemporalGap.before_index` names the 1-based position `p + 2` of the frame that
-# follows the gap (ledger ruling C-7).
+# `TemporalGap.before_index` is the one-based position `p + 2` of the Source Image
+# that follows the gap.
 FOLLOWING_FRAME_INDEX_OFFSET = 2
 UNMEASURABLE_CADENCE_WARNING = (
     "cannot infer a positive Capture Cadence; continuing without Temporal Gap detection"
 )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _PairElapsedTimes:
+    """Hold each adjacent pair's active-schedule and wall-clock elapsed times."""
+
+    # The Capture Cadence median and the Temporal Gap test only count time inside the
+    # active Capture Windows, while a Gap Slate keeps showing the outage the camera
+    # really skipped, so both readings of every pair are kept side by side.
+    active: tuple[datetime.timedelta, ...]
+    wall_clock: tuple[datetime.timedelta, ...]
 
 
 def compute_pair_elapsed(
@@ -48,6 +61,36 @@ def compute_pair_elapsed(
         return current.capture_local_time - previous.capture_local_time
     previous_instant, current_instant = pair_instants
     return current_instant - previous_instant
+
+
+def compute_pair_active_elapsed(
+    previous: SourceImageRecord,
+    current: SourceImageRecord,
+    schedule: WeeklySchedule | None = None,
+    *,
+    windows_configured: bool = False,
+) -> datetime.timedelta:
+    """Return the elapsed time inside the active Capture Windows between two Source Images.
+
+    Args:
+        previous: The chronologically earlier Source Image.
+        current: The chronologically later Source Image.
+        schedule: The active weekly schedule, or None when no schedule is in play.
+        windows_configured: Whether any Capture Window rule is configured; a
+            supplied schedule is only integrated when it is True.
+
+    Returns:
+        The active elapsed time when Capture Windows apply, otherwise the plain
+        wall-clock elapsed time.
+    """
+    if windows_configured and schedule is not None:
+        return integrate_active_schedule(
+            previous,
+            current,
+            schedule,
+            windows_configured=windows_configured,
+        )
+    return compute_pair_elapsed(previous, current)
 
 
 def sort_source_images(
@@ -78,6 +121,7 @@ def analyze_cadence_and_gaps(
     configured_cadence: datetime.timedelta | None,
     gap_multiplier: float,
     gap_mode: GapMode,
+    schedule: WeeklySchedule | None = None,
 ) -> CadenceAnalysis:
     """Infer or honour the Capture Cadence and detect every Temporal Gap.
 
@@ -88,6 +132,9 @@ def analyze_cadence_and_gaps(
             time is strictly greater than `gap_multiplier * cadence`.
         gap_mode: Gap handling mode; it only decides the failure behaviour when
             no positive cadence can be inferred.
+        schedule: The active weekly schedule; supplying it measures every pair
+            inside the active Capture Windows only, so scheduled exclusions never
+            form a Temporal Gap.
 
     Returns:
         The effective cadence, whether it was configured, and the detected gaps.
@@ -98,21 +145,21 @@ def analyze_cadence_and_gaps(
             positive and `gap_mode` is `GapMode.SLATE`.
     """
     _require_minimum_sequence(sorted_records)
-    elapsed_intervals = _compute_elapsed_intervals(sorted_records)
+    pair_elapsed_times = _compute_pair_elapsed_times(sorted_records, schedule)
     if configured_cadence is not None:
         return _build_cadence_analysis(
             sorted_records,
-            elapsed_intervals,
+            pair_elapsed_times,
             configured_cadence,
             gap_multiplier,
             cadence_is_configured=True,
         )
-    inferred_cadence = _compute_median_duration(elapsed_intervals)
+    inferred_cadence = _compute_median_duration(pair_elapsed_times.active)
     if inferred_cadence <= ZERO_DURATION:
         return _resolve_unmeasurable_cadence(gap_mode)
     return _build_cadence_analysis(
         sorted_records,
-        elapsed_intervals,
+        pair_elapsed_times,
         inferred_cadence,
         gap_multiplier,
         cadence_is_configured=False,
@@ -179,12 +226,44 @@ def _capture_local_time_and_path(record: SourceImageRecord) -> tuple[datetime.da
     return (record.capture_local_time, record.relative_posix_path)
 
 
-def _compute_elapsed_intervals(
+def _compute_pair_elapsed_times(
+    sorted_records: collections.abc.Sequence[SourceImageRecord],
+    schedule: WeeklySchedule | None,
+) -> _PairElapsedTimes:
+    """Return each adjacent pair's active-schedule and wall-clock elapsed times."""
+    if schedule is None:
+        # Without a Capture Window schedule both readings describe the same interval,
+        # so every pair is measured once and the immutable tuple is shared.
+        wall_clock_elapsed = _compute_wall_clock_elapsed(sorted_records)
+        return _PairElapsedTimes(active=wall_clock_elapsed, wall_clock=wall_clock_elapsed)
+    return _PairElapsedTimes(
+        active=_compute_active_elapsed(sorted_records, schedule),
+        wall_clock=_compute_wall_clock_elapsed(sorted_records),
+    )
+
+
+def _compute_wall_clock_elapsed(
     sorted_records: collections.abc.Sequence[SourceImageRecord],
 ) -> tuple[datetime.timedelta, ...]:
-    """Return the elapsed time of every adjacent pair in sorted order."""
+    """Return every adjacent pair's wall-clock elapsed time."""
     return tuple(
         compute_pair_elapsed(previous, current)
+        for previous, current in zip(sorted_records, sorted_records[1:], strict=False)
+    )
+
+
+def _compute_active_elapsed(
+    sorted_records: collections.abc.Sequence[SourceImageRecord],
+    schedule: WeeklySchedule,
+) -> tuple[datetime.timedelta, ...]:
+    """Return every adjacent pair's elapsed time inside the active Capture Windows."""
+    return tuple(
+        compute_pair_active_elapsed(
+            previous,
+            current,
+            schedule,
+            windows_configured=True,
+        )
         for previous, current in zip(sorted_records, sorted_records[1:], strict=False)
     )
 
@@ -203,7 +282,7 @@ def _compute_median_duration(
 
 def _build_cadence_analysis(
     sorted_records: collections.abc.Sequence[SourceImageRecord],
-    elapsed_intervals: collections.abc.Sequence[datetime.timedelta],
+    pair_elapsed_times: _PairElapsedTimes,
     capture_cadence: datetime.timedelta,
     gap_multiplier: float,
     *,
@@ -215,7 +294,7 @@ def _build_cadence_analysis(
         cadence_is_configured=cadence_is_configured,
         temporal_gaps=_detect_temporal_gaps(
             sorted_records,
-            elapsed_intervals,
+            pair_elapsed_times,
             capture_cadence,
             gap_multiplier,
         ),
@@ -224,21 +303,23 @@ def _build_cadence_analysis(
 
 def _detect_temporal_gaps(
     sorted_records: collections.abc.Sequence[SourceImageRecord],
-    elapsed_intervals: collections.abc.Sequence[datetime.timedelta],
+    pair_elapsed_times: _PairElapsedTimes,
     capture_cadence: datetime.timedelta,
     gap_multiplier: float,
 ) -> tuple[TemporalGap, ...]:
-    """Return every pair whose elapsed time exceeds the jitter threshold."""
+    """Return every pair whose active elapsed time exceeds the jitter threshold."""
     gap_threshold = capture_cadence * gap_multiplier
     temporal_gaps: list[TemporalGap] = []
-    for pair_index, elapsed in enumerate(elapsed_intervals):
-        if elapsed > gap_threshold:
+    for pair_index, active_elapsed in enumerate(pair_elapsed_times.active):
+        if active_elapsed > gap_threshold:
             temporal_gaps.append(
                 TemporalGap(
                     before_index=pair_index + FOLLOWING_FRAME_INDEX_OFFSET,
                     previous_local_time=sorted_records[pair_index].capture_local_time,
                     next_local_time=sorted_records[pair_index + 1].capture_local_time,
-                    skipped_duration=elapsed,
+                    # The Gap Slate reports the time the camera really skipped, so a gap
+                    # spanning excluded Capture Windows still shows the whole outage.
+                    skipped_duration=pair_elapsed_times.wall_clock[pair_index],
                 )
             )
     return tuple(temporal_gaps)

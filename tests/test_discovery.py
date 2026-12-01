@@ -14,6 +14,11 @@ from i2v._errors import InvalidImageError
 from i2v._models import DiscoveredFile
 
 
+def messages_at_level(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
+    """Return the formatted messages of every captured record at one log level."""
+    return [record.getMessage() for record in caplog.records if record.levelno == level]
+
+
 @pytest.mark.parametrize(
     ("relative_paths", "expected_relative_posix_paths"),
     [
@@ -296,7 +301,7 @@ def test_scan_source_images_fails_fast_on_missing_capture_timestamp(
     assert error_info.value.offending_path == untimestamped_path
 
 
-def test_scan_source_images_skips_corrupt_candidate_with_warning(
+def test_scan_source_images_skips_corrupt_candidate_with_debug_and_aggregated_warning(
     tmp_path: pathlib.Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -315,7 +320,7 @@ def test_scan_source_images_skips_corrupt_candidate_with_warning(
         DiscoveredFile(path=last_path, relative_posix_path="IMG_0003.JPG"),
     ]
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG, logger="i2v._discovery"):
         result = scan_source_images(candidates, skip_invalid=True)
 
     assert [record.relative_posix_path for record in result.records] == [
@@ -323,10 +328,14 @@ def test_scan_source_images_skips_corrupt_candidate_with_warning(
         "IMG_0003.JPG",
     ]
     assert result.skipped_invalid_count == 1
-    assert any(str(corrupt_path) in message for message in caplog.messages)
+    assert messages_at_level(caplog, logging.DEBUG) == ["unreadable image header: IMG_0002.JPG"]
+    assert messages_at_level(caplog, logging.WARNING) == [
+        "Skipped invalid Source Images: 1 (unreadable image header)"
+    ]
+    assert str(tmp_path) not in caplog.text
 
 
-def test_scan_source_images_skips_untimestamped_candidate_with_warning(
+def test_scan_source_images_skips_untimestamped_candidate_with_debug_and_aggregated_warning(
     tmp_path: pathlib.Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -345,7 +354,7 @@ def test_scan_source_images_skips_untimestamped_candidate_with_warning(
         DiscoveredFile(path=last_path, relative_posix_path="IMG_0003.JPG"),
     ]
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG, logger="i2v._discovery"):
         result = scan_source_images(candidates, skip_invalid=True)
 
     assert [record.relative_posix_path for record in result.records] == [
@@ -353,7 +362,13 @@ def test_scan_source_images_skips_untimestamped_candidate_with_warning(
         "IMG_0003.JPG",
     ]
     assert result.skipped_invalid_count == 1
-    assert any(str(untimestamped_path) in message for message in caplog.messages)
+    assert messages_at_level(caplog, logging.DEBUG) == [
+        "missing EXIF capture timestamp: IMG_0002.JPG"
+    ]
+    assert messages_at_level(caplog, logging.WARNING) == [
+        "Skipped invalid Source Images: 1 (missing EXIF capture timestamp)"
+    ]
+    assert str(tmp_path) not in caplog.text
 
 
 def test_scan_source_images_reports_every_skipped_candidate(
@@ -380,7 +395,7 @@ def test_scan_source_images_reports_every_skipped_candidate(
     assert result.skipped_invalid_count == 2
 
 
-def test_scan_source_images_skips_unsafe_image_dimensions_with_warning(
+def test_scan_source_images_skips_unsafe_image_dimensions_with_debug_and_aggregated_warning(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -409,7 +424,7 @@ def test_scan_source_images_skips_unsafe_image_dimensions_with_warning(
         DiscoveredFile(path=last_path, relative_posix_path="IMG_0003.PNG"),
     ]
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG, logger="i2v._discovery"):
         result = scan_source_images(candidates, skip_invalid=True)
 
     assert [record.relative_posix_path for record in result.records] == [
@@ -417,7 +432,149 @@ def test_scan_source_images_skips_unsafe_image_dimensions_with_warning(
         "IMG_0003.PNG",
     ]
     assert result.skipped_invalid_count == 1
-    assert any(
-        "unsafe image dimensions" in message and str(unsafe_path) in message
-        for message in caplog.messages
+    assert messages_at_level(caplog, logging.DEBUG) == ["unsafe image dimensions: IMG_0002.PNG"]
+    assert messages_at_level(caplog, logging.WARNING) == [
+        "Skipped invalid Source Images: 1 (unsafe image dimensions)"
+    ]
+    assert str(tmp_path) not in caplog.text
+
+
+def test_scan_source_images_emits_one_warning_per_skip_reason_with_counts(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    image = PIL.Image.new("RGB", (20, 10), (1, 2, 3))
+    timestamped_exif = PIL.Image.Exif()
+    timestamped_exif[PIL.ExifTags.IFD.Exif] = {0x9003: "2024:05:01 06:00:00"}
+    timestamped_exif_bytes = timestamped_exif.tobytes()
+    corrupt_paths = ["IMG_0001.JPG", "IMG_0002.JPG", "IMG_0003.JPG"]
+    untimestamped_paths = ["IMG_0004.JPG", "IMG_0005.JPG"]
+    valid_paths = ["IMG_0006.JPG", "IMG_0007.JPG"]
+    for corrupt_path in corrupt_paths:
+        (tmp_path / corrupt_path).write_bytes(b"not an image at all")
+    for untimestamped_path in untimestamped_paths:
+        image.save(tmp_path / untimestamped_path, format="JPEG")
+    for valid_path in valid_paths:
+        image.save(tmp_path / valid_path, format="JPEG", exif=timestamped_exif_bytes)
+    candidates = [
+        DiscoveredFile(path=tmp_path / candidate_path, relative_posix_path=candidate_path)
+        for candidate_path in corrupt_paths + untimestamped_paths + valid_paths
+    ]
+
+    with caplog.at_level(logging.DEBUG, logger="i2v._discovery"):
+        result = scan_source_images(candidates, skip_invalid=True)
+
+    assert [record.relative_posix_path for record in result.records] == [
+        "IMG_0006.JPG",
+        "IMG_0007.JPG",
+    ]
+    assert result.skipped_invalid_count == 5
+    assert messages_at_level(caplog, logging.DEBUG) == [
+        "unreadable image header: IMG_0001.JPG",
+        "unreadable image header: IMG_0002.JPG",
+        "unreadable image header: IMG_0003.JPG",
+        "missing EXIF capture timestamp: IMG_0004.JPG",
+        "missing EXIF capture timestamp: IMG_0005.JPG",
+    ]
+    assert messages_at_level(caplog, logging.WARNING) == [
+        "Skipped invalid Source Images: 3 (unreadable image header)",
+        "Skipped invalid Source Images: 2 (missing EXIF capture timestamp)",
+    ]
+    assert str(tmp_path) not in caplog.text
+
+
+def test_scan_source_images_advances_scan_hook_once_per_candidate(
+    tmp_path: pathlib.Path,
+) -> None:
+    image = PIL.Image.new("RGB", (20, 10), (1, 2, 3))
+    exif = PIL.Image.Exif()
+    exif[PIL.ExifTags.IFD.Exif] = {0x9003: "2024:05:01 06:00:00"}
+    exif_bytes = exif.tobytes()
+    candidate_paths = ["IMG_0001.JPG", "IMG_0002.JPG", "IMG_0003.JPG"]
+    for candidate_path in candidate_paths:
+        image.save(tmp_path / candidate_path, format="JPEG", exif=exif_bytes)
+    candidates = [
+        DiscoveredFile(path=tmp_path / candidate_path, relative_posix_path=candidate_path)
+        for candidate_path in candidate_paths
+    ]
+    scanned_count = 0
+
+    def count_scanned_candidate() -> None:
+        nonlocal scanned_count
+        scanned_count += 1
+
+    result = scan_source_images(candidates, on_candidate_scanned=count_scanned_candidate)
+
+    assert len(result.records) == len(candidates)
+    assert scanned_count == len(candidates)
+
+
+def test_scan_source_images_advances_scan_hook_for_every_skipped_candidate(
+    tmp_path: pathlib.Path,
+) -> None:
+    corrupt_path = tmp_path / "IMG_0001.JPG"
+    corrupt_path.write_bytes(b"not an image at all")
+    untimestamped_path = tmp_path / "IMG_0002.JPG"
+    image = PIL.Image.new("RGB", (20, 10), (1, 2, 3))
+    image.save(untimestamped_path, format="JPEG")
+    valid_path = tmp_path / "IMG_0003.JPG"
+    exif = PIL.Image.Exif()
+    exif[PIL.ExifTags.IFD.Exif] = {0x9003: "2024:05:01 06:00:00"}
+    image.save(valid_path, format="JPEG", exif=exif.tobytes())
+    candidates = [
+        DiscoveredFile(path=corrupt_path, relative_posix_path="IMG_0001.JPG"),
+        DiscoveredFile(path=untimestamped_path, relative_posix_path="IMG_0002.JPG"),
+        DiscoveredFile(path=valid_path, relative_posix_path="IMG_0003.JPG"),
+    ]
+    scanned_count = 0
+
+    def count_scanned_candidate() -> None:
+        nonlocal scanned_count
+        scanned_count += 1
+
+    result = scan_source_images(
+        candidates,
+        skip_invalid=True,
+        on_candidate_scanned=count_scanned_candidate,
     )
+
+    assert [record.relative_posix_path for record in result.records] == ["IMG_0003.JPG"]
+    assert result.skipped_invalid_count == 2
+    assert scanned_count == len(candidates)
+
+
+def test_scan_source_images_leaves_scan_hook_at_completed_candidates_on_fail_fast(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    valid_path = tmp_path / "IMG_0001.JPG"
+    image = PIL.Image.new("RGB", (20, 10), (1, 2, 3))
+    exif = PIL.Image.Exif()
+    exif[PIL.ExifTags.IFD.Exif] = {0x9003: "2024:05:01 06:00:00"}
+    image.save(valid_path, format="JPEG", exif=exif.tobytes())
+    corrupt_path = tmp_path / "IMG_0002.JPG"
+    corrupt_path.write_bytes(b"not an image at all")
+    trailing_path = tmp_path / "IMG_0003.JPG"
+    image.save(trailing_path, format="JPEG", exif=exif.tobytes())
+    candidates = [
+        DiscoveredFile(path=valid_path, relative_posix_path="IMG_0001.JPG"),
+        DiscoveredFile(path=corrupt_path, relative_posix_path="IMG_0002.JPG"),
+        DiscoveredFile(path=trailing_path, relative_posix_path="IMG_0003.JPG"),
+    ]
+    scanned_count = 0
+
+    def count_scanned_candidate() -> None:
+        nonlocal scanned_count
+        scanned_count += 1
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="i2v._discovery"),
+        pytest.raises(InvalidImageError) as error_info,
+    ):
+        scan_source_images(candidates, on_candidate_scanned=count_scanned_candidate)
+
+    assert error_info.value.offending_path == corrupt_path
+    assert str(corrupt_path) in str(error_info.value)
+    assert scanned_count == 1
+    assert messages_at_level(caplog, logging.DEBUG) == []
+    assert messages_at_level(caplog, logging.WARNING) == []
